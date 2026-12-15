@@ -68,7 +68,7 @@ struct VoicePanelView: View {
         if let transcript = companionManager.lastTranscript, !transcript.isEmpty { return transcript }
         switch companionManager.voiceState {
         case .idle, .starting: return "Starting…"
-        case .listening: return "Listening…"
+        case .listening: return companionManager.voiceProvider.selectsControls ? "Listening · pause to send" : "Listening…"
         case .processing: return companionManager.speechModel == nil ? "Thinking…" : "Transcribing…"
         case .responding: return "Speaking…"
         }

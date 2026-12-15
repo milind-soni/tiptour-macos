@@ -20,7 +20,7 @@ struct VoiceTests {
     }
 
     @Test func providersUseTheSameBoundedTools() throws {
-        for provider in VoiceProvider.allCases {
+        for provider in VoiceProvider.allCases where !provider.selectsControls {
             let settings = LiveVoiceClient(provider: provider).setupMessage(systemPrompt: "Test instructions")
             #expect(JSONSerialization.isValidJSONObject(settings))
             let tools: [[String: Any]]
@@ -54,7 +54,7 @@ struct VoiceTests {
             channels[0][frame] = 0.4
             channels[1][frame] = 0.2
         }
-        for provider in VoiceProvider.allCases {
+        for provider in VoiceProvider.allCases where !provider.selectsControls {
             let converter = BuddyPCM16AudioConverter(targetSampleRate: provider.inputSampleRate)
             let data = try #require(converter.convertToPCM16Data(from: buffer))
             let expectedBytes = provider == .gemini ? 3200 : 4800
@@ -160,6 +160,106 @@ struct VoiceTests {
         #expect(defaults.data(forKey: "hexSpeechModel") == nil)
         defaults.set("unknown-id", forKey: "localSpeechModelID")
         #expect(TipTourDefaults.loadSpeechModel(from: defaults) == .bundled)
+    }
+
+    private func sampleChoices() throws -> VoiceChoices {
+        let button = VoiceChoices.Candidate(id: "local-private-id", label: "Save", source: "yolo", box: [8, 12, 24, 60])
+        return try VoiceChoices(transcript: "Click Save", candidates: [button, button])
+    }
+
+    @Test func commandProvidersRequireLocalSpeech() async {
+        for provider in [VoiceProvider.jev, .chatGPT] {
+            #expect(provider.speechInput(nil) == .bundled)
+            #expect(provider.speechInput(LocalSpeechModel.catalog[1]) == LocalSpeechModel.catalog[1])
+            await #expect(throws: VoiceFailure.self) {
+                try await LiveVoiceClient(provider: provider).connect(apiKey: "", systemPrompt: "")
+            }
+        }
+        #expect(VoiceProvider.gemini.speechInput(nil) == nil)
+        #expect(VoiceProvider.openAI.speechInput(nil) == nil)
+    }
+
+    @Test func pauseDetectorRejectsTapsAndShortPausesAndOnlySubmitsOnce() {
+        var pause = CommandPauseDetector()
+        func submit(level: CGFloat, at time: TimeInterval) -> Bool {
+            pause.shouldSubmit(level: level, at: time)
+        }
+        #expect(!submit(level: 0, at: 0))
+        #expect(!submit(level: 0.1, at: 0.1))
+        #expect(!submit(level: 0.001, at: 1))
+        for time in [1.2, 1.24, 1.28] { #expect(!submit(level: 0.05, at: time)) }
+        #expect(!submit(level: 0.001, at: 1.6))
+        #expect(!submit(level: 0.09, at: 1.7))
+        #expect(!submit(level: 0, at: 2.05))
+        #expect(submit(level: 0, at: 2.3))
+        #expect(!submit(level: 0, at: 2.5))
+    }
+
+    @Test func jevUsesNamedChoicesAndSeparateKeysWithoutPixelsOrLocalIDs() throws {
+        let choices = try sampleChoices()
+        #expect(choices.options.count == 2)
+        #expect(JevRoute.typeSafe.keyName == "jevAPIKey")
+        #expect(JevRoute.typeSafe.keyName != JevRoute.openRouter.keyName)
+        for route in JevRoute.allCases {
+            let request = try JevDecision.request(for: choices, route: route, key: "test-key")
+            #expect(request.url?.host == (route == .typeSafe ? "api.typesafe.ai" : "openrouter.ai"))
+            #expect(request.url?.path == (route == .typeSafe ? "/v1/systemone" : "/api/v1/decisions"))
+            #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer test-key")
+            let body = try #require(request.httpBody)
+            let json = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+            #expect(Set(json.keys) == ["model", "state", "questions"])
+            #expect(json["state"] as? String == "Click Save")
+            #expect(json["model"] as? String == route.modelID)
+            #expect(!String(decoding: body, as: UTF8.self).contains("local-private-id"))
+            #expect(throws: VoiceFailure.self) { try JevDecision.request(for: choices, route: route, key: "") }
+        }
+    }
+
+    @Test func jevOnlyAcceptsTheWinningListedControlAndKnownActions() throws {
+        let choices = try sampleChoices()
+        func resolve(_ choice: String, probabilities: [String: Double], action: String = "click") throws -> String {
+            let data = try JSONSerialization.data(withJSONObject: ["answers": [
+                "target": ["type": "choice", "choice": choice, "probabilities": probabilities],
+                "action": ["type": "choice", "choice": action, "probabilities": [action: 1.0]]
+            ]])
+            return try choices.targetID(for: JevDecision.parse(data, choices: choices))
+        }
+        #expect(try resolve("item1", probabilities: ["item1": 0.51, "none": 0.49], action: "right_click") == "local-private-id")
+        #expect(throws: VoiceFailure.self) { try resolve("none", probabilities: ["none": 1]) }
+        #expect(throws: VoiceFailure.self) { try resolve("alien", probabilities: ["alien": 1]) }
+        #expect(throws: VoiceFailure.self) { try resolve("item1", probabilities: ["none": 0.8, "item1": 0.2]) }
+        #expect(throws: VoiceFailure.self) { try resolve("item1", probabilities: ["item1": 1], action: "type") }
+    }
+
+    @Test func codexRequiresChatGPTAndACompletedToolFreeChoice() throws {
+        #expect(CodexDecision.signedInWithChatGPT(Data("Logged in using ChatGPT\n".utf8)))
+        #expect(!CodexDecision.signedInWithChatGPT(Data("Logged in using an API key".utf8)))
+        #expect(!CodexDecision.signedInWithChatGPT(Data("Not logged in using ChatGPT".utf8)))
+        #expect(CodexDecision.arguments.contains("--ignore-user-config"))
+        #expect(CodexDecision.arguments.contains("read-only"))
+        let message = #"{"type":"item.completed","item":{"type":"agent_message","text":"{\"target\":\"item1\",\"action\":\"point\"}"}}"# + "\n"
+        let finish = #"{"type":"turn.completed"}"#
+        let tool = #"{"type":"item.started","item":{"type":"command_execution"}}"# + "\n"
+        let choice = try CodexDecision.parse(Data((message + finish).utf8))
+        #expect(choice.action == .point)
+        #expect(try sampleChoices().targetID(for: choice) == "local-private-id")
+        for invalid in [message, message + message + finish, tool + message + finish, finish] {
+            #expect(throws: VoiceFailure.self) { try CodexDecision.parse(Data(invalid.utf8)) }
+        }
+    }
+
+    @Test func spokenChoiceRequiresAFreshPerceptionPass() throws {
+        let cache = LocalPerceptionTargetCache()
+        let started = Date()
+        cache.update(elements: [["label": "Save", "source": "yolo", "bbox": [10, 20, 90, 60]]],
+                     imageSize: CGSize(width: 100, height: 100),
+                     displayFrame: CGRect(x: 0, y: 0, width: 100, height: 100))
+        let original = try #require(cache.currentTargets(updatedAfter: started).first)
+        #expect(original.label == "Save")
+        #expect(original.normalizedBox2D == [200, 100, 600, 900])
+        #expect(cache.currentTargets(updatedAfter: Date().addingTimeInterval(1)).isEmpty)
+        cache.clear()
+        #expect(cache.currentTargets().isEmpty)
     }
 
     @Test func targetContinuityAllowsJitterButRejectsDifferentControls() {

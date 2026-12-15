@@ -1106,7 +1106,10 @@ final class TipTourEngine {
         return await runPointerAction(pointerActionRequest)
     }
 
-    func runPointerAction(_ pointerActionRequest: PointerActionRequest) async -> TipTourEnginePlanNextActionResult {
+    func runPointerAction(
+        _ pointerActionRequest: PointerActionRequest,
+        voiceTarget: (processID: pid_t, control: LocalPerceptionTargetCache.SnapshotTarget)? = nil
+    ) async -> TipTourEnginePlanNextActionResult {
         let traceID = pointerActionRequest.traceID ?? TipTourActionTrace.makeID(source: "action")
         let pointerActionRequest = pointerActionRequest.withTraceID(traceID)
         let actionStartedAt = Date()
@@ -1116,12 +1119,14 @@ final class TipTourEngine {
             metadata: pointerActionMetadata(pointerActionRequest)
         )
         activityReporter("TipTour locating \(pointerActionRequest.targetLabel ?? pointerActionRequest.goal)")
-        let selectedTargetBeforeRefresh = explicitTarget(
+        let selectedTargetBeforeRefresh = voiceTarget?.control ?? explicitTarget(
             requestedTargetID: pointerActionRequest.targetID,
             requestedTargetMark: pointerActionRequest.targetMark,
             targets: LocalPerceptionTargetCache.shared.currentTargets()
         )
-        await activateRequestedApplicationForPerceptionIfNeeded(pointerActionRequest.app)
+        if voiceTarget == nil {
+            await activateRequestedApplicationForPerceptionIfNeeded(pointerActionRequest.app)
+        }
 
         if let targetlessStep = targetlessPlanNextActionStep(for: pointerActionRequest) {
             recordEngineEvent(
@@ -1138,9 +1143,19 @@ final class TipTourEngine {
             )
         }
 
+        let refreshStarted = Date()
         await refreshLocalPerception("harness plan-next-action")
 
-        let targets = LocalPerceptionTargetCache.shared.currentTargets()
+        // A spoken choice belongs to the original app and detection, even if the cache
+        // refreshed during the network request. Never revive a stale target on capture failure.
+        if let voiceTarget, Task.isCancelled || NSWorkspace.shared.frontmostApplication?.processIdentifier != voiceTarget.processID {
+            return TipTourEnginePlanNextActionResult(
+                ok: false, traceID: traceID, reason: "voice_target_changed", message: "The active app changed. Try again.",
+                activeApp: nil, plannedStep: nil, submission: nil, workflowOutcome: nil, validation: nil,
+                attempts: [], repaired: false, targets: []
+            )
+        }
+        let targets = LocalPerceptionTargetCache.shared.currentTargets(updatedAfter: voiceTarget == nil ? nil : refreshStarted)
         guard !targets.isEmpty else {
             activityReporter("TipTour found no local targets")
             recordEngineEvent(

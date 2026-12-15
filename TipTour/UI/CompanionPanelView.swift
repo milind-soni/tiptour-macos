@@ -163,11 +163,16 @@ struct CompanionPanelView: View {
                 .buttonStyle(.link)
                 .pointerCursor()
             }
-            quickToggle("Remote Screenshots", isOn: Binding(
-                get: { companionManager.isScreenshotStreamingEnabled },
-                set: { companionManager.setScreenshotStreamingEnabled($0) }
-            ))
-            .help("Send screen context to your voice provider")
+            if companionManager.voiceProvider.selectsControls {
+                Label("Audio and images stay on this Mac", systemImage: "lock")
+                    .foregroundStyle(DS.Colors.textSecondary)
+            } else {
+                quickToggle("Remote Screenshots", isOn: Binding(
+                    get: { companionManager.isScreenshotStreamingEnabled },
+                    set: { companionManager.setScreenshotStreamingEnabled($0) }
+                ))
+                .help("Send screen context to your voice provider")
+            }
         }
         .toggleStyle(.switch)
         .controlSize(.small)

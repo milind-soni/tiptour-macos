@@ -1,17 +1,72 @@
 import Foundation
 
+nonisolated enum JevRoute: String, CaseIterable {
+    case typeSafe
+    case openRouter
+
+    var title: String { self == .typeSafe ? "TypeSafe" : "OpenRouter" }
+    var modelID: String { self == .typeSafe ? "jev-latest" : "typesafe/jev-1.14" }
+    var keyName: String { self == .typeSafe ? "jevAPIKey" : "openRouterAPIKey" }
+    var keyPageURL: URL? {
+        URL(string: self == .typeSafe ? "https://console.typesafe.ai" : "https://openrouter.ai/settings/keys")
+    }
+    var endpoint: URL {
+        URL(string: self == .typeSafe ? "https://api.typesafe.ai/v1/systemone" : "https://openrouter.ai/api/v1/decisions")!
+    }
+}
+
 nonisolated enum VoiceProvider: String, CaseIterable, Identifiable {
     case gemini
     case openAI
+    case jev
+    case chatGPT
 
     var id: String { rawValue }
-    var title: String { self == .gemini ? "Gemini" : "OpenAI" }
-    var modelID: String { self == .gemini ? "gemini-4-live" : "gpt-realtime-2.1" }
-    var modelTitle: String { self == .gemini ? "Gemini 4 Live" : "GPT-Realtime 2.1" }
-    var keyName: String { self == .gemini ? "geminiAPIKey" : "openAIAPIKey" }
-    var inputSampleRate: Double { self == .gemini ? 16_000 : 24_000 }
+    var selectsControls: Bool { self == .jev || self == .chatGPT }
+    var title: String {
+        switch self {
+        case .gemini: "Gemini"
+        case .openAI: "OpenAI"
+        case .jev: "JEV"
+        case .chatGPT: "ChatGPT"
+        }
+    }
+    var modelID: String {
+        switch self {
+        case .gemini: "gemini-4-live"
+        case .openAI: "gpt-realtime-2.1"
+        case .jev: JevRoute.typeSafe.modelID
+        case .chatGPT: "codex"
+        }
+    }
+    var modelTitle: String {
+        switch self {
+        case .gemini: "Gemini 4 Live"
+        case .openAI: "GPT-Realtime 2.1"
+        case .jev: "JEV"
+        case .chatGPT: "ChatGPT via Codex"
+        }
+    }
+    var keyName: String {
+        switch self {
+        case .gemini: "geminiAPIKey"
+        case .openAI: "openAIAPIKey"
+        case .jev: JevRoute.typeSafe.keyName
+        case .chatGPT: ""
+        }
+    }
+    var inputSampleRate: Double { self == .openAI ? 24_000 : 16_000 }
     var keyPageURL: URL? {
-        URL(string: self == .gemini ? "https://aistudio.google.com/apikey" : "https://platform.openai.com/api-keys")
+        switch self {
+        case .gemini: URL(string: "https://aistudio.google.com/apikey")
+        case .openAI: URL(string: "https://platform.openai.com/api-keys")
+        case .jev: JevRoute.typeSafe.keyPageURL
+        case .chatGPT: nil
+        }
+    }
+
+    func speechInput(_ selected: LocalSpeechModel?) -> LocalSpeechModel? {
+        selectsControls ? selected ?? .bundled : selected
     }
 }
 

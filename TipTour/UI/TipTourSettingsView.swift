@@ -132,7 +132,7 @@ struct TipTourSettingsView: View {
         case .privacy:
             settingsRow(
                 title: "Remote Screenshots",
-                subtitle: "Send screenshots to the selected voice provider during a session.",
+                subtitle: "Share screen images with Gemini or OpenAI during live voice sessions. JEV and ChatGPT always use local detection.",
                 systemImage: "eye",
                 isOn: Binding(
                     get: { companionManager.isScreenshotStreamingEnabled },

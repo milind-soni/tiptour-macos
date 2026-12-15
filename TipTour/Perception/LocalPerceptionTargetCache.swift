@@ -58,8 +58,6 @@ final class LocalPerceptionTargetCache: @unchecked Sendable {
         "click", "press", "open", "choose", "select"
     ]
 
-    private init() {}
-
     func update(
         elements: [[String: Any]],
         imageSize: CGSize,
@@ -134,12 +132,13 @@ final class LocalPerceptionTargetCache: @unchecked Sendable {
         )
     }
 
-    func currentTargets(limit: Int = 160) -> [SnapshotTarget] {
+    func currentTargets(limit: Int = 160, updatedAfter: Date? = nil) -> [SnapshotTarget] {
         lock.lock()
         let currentSnapshot = snapshot
         lock.unlock()
 
         guard let currentSnapshot else { return [] }
+        if let updatedAfter, currentSnapshot.timestamp < updatedAfter { return [] }
 
         let cacheAgeMs = Int(Date().timeIntervalSince(currentSnapshot.timestamp) * 1000)
         guard cacheAgeMs < 60_000 else { return [] }

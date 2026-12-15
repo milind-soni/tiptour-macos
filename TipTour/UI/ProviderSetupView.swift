@@ -15,13 +15,46 @@ struct ProviderSetupView: View {
             }
             .labelsHidden()
             .pickerStyle(.segmented)
-            .controlSize(.large)
+            .controlSize(showSpeechModels ? .large : .regular)
             .pointerCursor()
-            ProviderKeyCard(title: "\(provider.title) API key",
-                            detail: "\(provider.modelTitle) receives your speech or transcript and any enabled screen context. Your key stays in Keychain.",
-                            keyName: provider.keyName, keyPageURL: provider.keyPageURL,
-                            onKeyChanged: companionManager.refreshProviderKeyStatus)
-                .id(provider)
+            if provider == .chatGPT {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Text("ChatGPT plan").fontWeight(.semibold)
+                        Spacer()
+                        Button("Check sign-in", action: companionManager.refreshProviderKeyStatus)
+                            .buttonStyle(.link).pointerCursor()
+                    }
+                    Text(companionManager.codexStatus)
+                        .foregroundStyle(companionManager.hasVoiceKey ? DS.Colors.success : DS.Colors.textSecondary)
+                        .textSelection(.enabled)
+                    Text("Codex uses your ChatGPT plan to choose a control from the transcript and screen labels with positions. Audio and images stay on your Mac.")
+                        .foregroundStyle(DS.Colors.textSecondary)
+                    Link("Set up Codex ↗", destination: URL(string: "https://developers.openai.com/codex/cli/")!)
+                        .pointerCursor()
+                }
+                .font(.system(size: 12))
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(15)
+                .background(DS.Colors.surface1, in: RoundedRectangle(cornerRadius: 10))
+            } else if provider == .jev {
+                let route = companionManager.jevRoute
+                Picker("JEV via", selection: Binding(get: { companionManager.jevRoute }, set: companionManager.selectJevRoute)) {
+                    ForEach(JevRoute.allCases, id: \.self) { choice in Text(choice.title).tag(choice) }
+                }
+                .pointerCursor()
+                ProviderKeyCard(title: "\(route.title) API key",
+                                detail: "\(route.modelID) chooses a control from the transcript and screen labels and positions found by YOLO and OCR. Audio and images stay on your Mac.",
+                                keyName: route.keyName, keyPageURL: route.keyPageURL,
+                                onKeyChanged: companionManager.refreshProviderKeyStatus)
+                    .id(route)
+            } else {
+                ProviderKeyCard(title: "\(provider.title) API key",
+                                detail: "\(provider.modelTitle) receives your speech or transcript and any enabled screen context. Your key stays in Keychain.",
+                                keyName: provider.keyName, keyPageURL: provider.keyPageURL,
+                                onKeyChanged: companionManager.refreshProviderKeyStatus)
+                    .id(provider)
+            }
             if showSpeechModels {
                 SpeechModelPicker(companionManager: companionManager)
             }
@@ -52,8 +85,10 @@ private struct SpeechModelPicker: View {
                         companionManager.selectSpeechModel(LocalSpeechModel.catalog.first { $0.id == identifier })
                     }
                 )) {
-                    Text("Direct audio").tag("")
-                    Divider()
+                    if !companionManager.voiceProvider.selectsControls {
+                        Text("Direct audio").tag("")
+                        Divider()
+                    }
                     ForEach(LocalSpeechModel.catalog) { model in
                         Text(model.name + (model.isBundled ? " · Built in" : model.isInstalled ? "" : " · \(model.sizeLabel)"))
                             .tag(model.id)
@@ -65,7 +100,9 @@ private struct SpeechModelPicker: View {
                 .disabled(store.downloadingID != nil)
             }
             if let model = companionManager.speechModel {
-                Text("Press Control + Option to record, then again to send. Audio stays on this Mac. \(companionManager.voiceProvider.title) receives the transcript and enabled screen context for a spoken reply.")
+                Text(companionManager.voiceProvider.selectsControls
+                    ? "Press Control + Option and name a control. Pause to send, or press again. TipTour clicks once or points when Auto-click is off."
+                    : "Press Control + Option to record, then again to send. Audio stays on this Mac. \(companionManager.voiceProvider.title) receives the transcript and enabled screen context for a spoken reply.")
                     .fixedSize(horizontal: false, vertical: true)
                 if !model.isBundled { modelControls(model) }
                 if let error = store.errorMessage {
