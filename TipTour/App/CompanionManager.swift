@@ -34,7 +34,7 @@ final class CompanionManager: ObservableObject {
         refreshProviderKeyStatus()
     }
 
-    func selectSpeechModel(_ model: HexSpeechModel?) {
+    func selectSpeechModel(_ model: LocalSpeechModel?) {
         guard voiceState == .idle else { return }
         speechModel = model
         TipTourDefaults.speechModel = model
@@ -163,7 +163,7 @@ final class CompanionManager: ObservableObject {
 
     private var voiceBackend: LiveVoiceSession?
     private let voicePanel = VoicePanelManager()
-    private var recording: HexVoiceRecording?
+    private var recording: LocalVoiceRecording?
     private var recordingMeter: Task<Void, Never>?
     private var replyTimeout: Task<Void, Never>?
     private var voiceSessionID: UUID?
@@ -2268,7 +2268,7 @@ final class CompanionManager: ObservableObject {
             voiceState = .processing
             voiceStartTask = Task {
                 do {
-                    let transcript = try await recording.finish(modelID: speechModel.id)
+                    let transcript = try await recording.finish(model: speechModel)
                     try Task.checkCancellation()
                     guard self.voiceSessionID == voiceSessionID else { return }
                     self.recording = nil
@@ -2312,11 +2312,11 @@ final class CompanionManager: ObservableObject {
         voiceStartTask = Task {
             do {
                 try await Task.sleep(for: .milliseconds(10))
-                if speechModel != nil {
-                    guard HexSpeech.executable != nil else {
-                        throw VoiceFailure("Install Hex or choose Direct audio in Settings.")
+                if let speechModel {
+                    guard speechModel.isInstalled else {
+                        throw VoiceFailure("Download \(speechModel.name) in Settings → Voice.")
                     }
-                    let recording = try HexVoiceRecording()
+                    let recording = try LocalVoiceRecording()
                     self.recording = recording
                     voiceState = .listening
                     recordingMeter = Task {

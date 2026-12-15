@@ -7,15 +7,16 @@ This file is the source of truth for coding agents; CLAUDE.md is a symlink.
 TipTour is a voice-only menu bar app for macOS 14.2+ (`LSUIElement=true`). Control + Option opens a nonactivating popup on the cursor display and starts listening. Escape and the stop button cancel the session. Control + Shift paints focus context.
 
 - Settings → Voice selects Gemini 4 Live (`gemini-4-live`) or OpenAI GPT-Realtime-2.1 (`gpt-realtime-2.1`). Gemini is the default. Use only the user's macOS Keychain key for the selected provider. Report save and removal failures accurately. Never read keys from environment variables, siblings or a hosted service.
-- Direct audio opens the microphone before the socket handshake. The next shortcut ends the conversation. With a Hex model selected, the next shortcut submits one local recording for transcription. Only the transcript and enabled context go to the provider for a spoken reply.
+- Direct audio opens the microphone before the socket handshake. The next shortcut ends the conversation. With an on-device model selected, the next shortcut submits one local recording for transcription. Only the transcript and enabled context go to the provider for a spoken reply.
 - Setup requires the selected provider's key, Microphone, Accessibility, Screen Recording, and Screen Content. Remote Screenshots controls off-device images independently of local grounding. The CUA switch gates input. Auto-click off allows point-only guidance.
 - Business Hand and Neko are mutually exclusive pointer styles for guidance. Keep the desktop clear between requests.
 - No text input mode, hosted proxy, separate planner, image generation, or video capture pipeline is bundled. Do not introduce them without a request.
 
 ## Architecture
 
-- `CompanionManager` owns the shortcut, cancellable session, Hex recorder, popup, provider callbacks, focus highlight, permissions and detection. Guard callbacks against stopped sessions. Keep voice tools to a single workflow action per spoken turn or the Apple Notes convenience action.
-- `LiveVoiceSession` manages ordered bounded microphone buffering, playback, opt-in image transport and tool dispatch. Direct input is 16 kHz for Gemini and 24 kHz for OpenAI. Both return 24 kHz PCM. Hex transcribes private temporary WAV files with an explicit model ID. Always clean up on completion and cancellation.
+- `CompanionManager` owns the shortcut, cancellable session, local recorder, popup, provider callbacks, focus highlight, permissions and detection. Guard callbacks against stopped sessions. Keep voice tools to a single workflow action per spoken turn or the Apple Notes convenience action.
+- `LiveVoiceSession` manages ordered bounded microphone buffering, playback, opt-in image transport and tool dispatch. Direct input is 16 kHz for Gemini and 24 kHz for OpenAI. Both return 24 kHz PCM. The local recorder writes private 16 kHz mono WAVs and removes them on completion or cancellation.
+- LocalSpeechEngine serializes native transcription through Rust and transcribe.cpp. Whisper Tiny ships in the bundle. SpeechModelStore verifies optional downloads against pinned byte counts and SHA-256 before installing in Application Support. Persist only catalog IDs. Missing local models must never switch to cloud audio.
 - `TipTourEngine` is the shared facade for perception, exact targets, workflow submission, history and localhost operations. `WorkflowRunner` owns pauses, per-operation tokens, target resolution and post-action checks. Only `ActionExecutor` and `TipTourActionDriver` deliver input.
 - Use exact local IDs or marks, then AX, browser DOM/CDP, local CoreML/OCR, and finally provider screenshot coordinates. Preserve Electron AX activation, batched reads, messaging timeouts, target pinning, clipboard and selected-range protections, and event-driven refreshes.
 - The Rust CUA macOS crates are compiled into a static library by Xcode. Keep the C ABI small, refuse protected prompts, and release Rust-owned strings with `tiptour_free`. Never retry an action through a different input path after a CUA refusal.
@@ -32,31 +33,36 @@ TipTour is a voice-only menu bar app for macOS 14.2+ (`LSUIElement=true`). Contr
 | `TipTour/Actions/ActionExecutor.swift` | Driver gates, target pinning, selection and clipboard protections (~970 lines) |
 | `TipTour/Actions/RustCuaDriver.swift` | Swift adapter for CUA, AX and application launch (~150 lines) |
 | `RustDriver/lib.rs` | CUA input, window enumeration and CDP exports (~150 lines) |
-| `RustDriver/TipTourDriver.h` | C bridge declarations (~10 lines) |
+| `RustDriver/TipTourDriver.h` | Input and speech bridge declarations (~20 lines) |
 | `RustDriver/Cargo.toml` | Locked static library dependencies (~20 lines) |
-| `scripts/build-driver.sh` | Download verified source and build each architecture (~50 lines) |
+| `scripts/build-driver.sh` | Download verified source and build each architecture (~55 lines) |
 | `TipTour/Voice/VoiceProvider.swift` | Model IDs, Keychain names, rates and events (~40 lines) |
 | `TipTour/Voice/LiveVoiceSession.swift` | Mic, playback, screenshot and tool lifecycle (~770 lines) |
 | `TipTour/Voice/LiveVoiceClient.swift` | WebSockets, shared tools and Gemini protocol (~630 lines) |
 | `TipTour/Voice/OpenAIRealtime.swift` | Realtime setup, events and function results (~75 lines) |
-| `TipTour/Voice/HexSpeech.swift` | Hex catalog, local recording and transcription (~130 lines) |
+| `TipTour/Voice/LocalSpeech.swift` | Local recording, cancellation and decoding (~90 lines) |
+| `TipTour/Voice/LocalSpeechModel.swift` | Model catalog, file locations and integrity checks (~160 lines) |
+| `TipTour/Voice/SpeechModelStore.swift` | Model download progress, cancellation and removal (~80 lines) |
+| `RustDriver/speech.rs` | Native speech inference and utterance chunking (~170 lines) |
+| `scripts/bundle-speech.sh` | Verify, cache and bundle Whisper Tiny (~25 lines) |
+| `scripts/test-local-speech.sh` | Synthetic speech test with the built library and bundled weights (~40 lines) |
 | `TipTour/Voice/PCM16AudioConverter.swift` | Downmix and resample capture buffers (~165 lines) |
 | `TipTour/UI/VoicePanel.swift` | Reactive floating transcript, send, stop and Escape handling (~175 lines) |
-| `TipTour/UI/ProviderSetupView.swift` | Provider selection, key editor and Hex catalog (~245 lines) |
+| `TipTour/UI/ProviderSetupView.swift` | Provider selection, key editor and local model picker (~250 lines) |
 | `TipTour/UI/CompanionPanelView.swift` | Setup, start/stop, quick controls and menu utilities (~275 lines) |
 | `TipTour/UI/TipTourSettingsView.swift` | Voice, actions, privacy, permissions and appearance (~340 lines) |
 | `TipTour/UI/BusinessHandCursorView.swift` | Pointer rendering and motion (~90 lines) |
 | `TipTour/Utilities/KeychainStore.swift` | Device-local provider credentials (~100 lines) |
-| `TipTourTests/VoiceTests.swift` | Protocol, offline audio, shortcut and targeting tests (~150 lines) |
+| `TipTourTests/VoiceTests.swift` | Protocol, offline audio, shortcut model validation, migration and targeting tests (~180 lines) |
 | `scripts/test-voice.sh` | Isolated Swift test package (~20 lines) |
 
 See `docs/source-layout.md` for other directories.
 
 ## Build and verification
 
-Use Xcode and Rust 1.97.1 via rustup. Universal builds require `rustup target add aarch64-apple-darwin x86_64-apple-darwin`. Set your signing team in Xcode. Build with `xcodebuild -project tiptour-macos.xcodeproj -scheme tiptour-macos -configuration Debug build`. First build fetches checksum-verified CUA 0.76.3 and locked crates. Cache files stay in `.build/cua`. Update the source tag, archive checksum, Cargo versions, lockfile and license notices together.
+Use Xcode, CMake and Rust 1.97.1 via rustup. Universal builds require `rustup target add aarch64-apple-darwin x86_64-apple-darwin`. Set your signing team in Xcode. Build with `xcodebuild -project tiptour-macos.xcodeproj -scheme tiptour-macos -configuration Debug build`. First build fetches checksum-verified CUA 0.76.3 and locked crates including transcribe.cpp. CUA and speech weights are cached in `.build/cua` and `.build/speech`. Update the source tag, archive checksum, Cargo versions, lockfile and license notices together.
 
-Run `scripts/test-voice.sh` and, after building once, `cargo test --locked --manifest-path RustDriver/Cargo.toml`. Rebuilt apps may need Screen Recording and Accessibility reapproved. Do not fix known non-blocking Swift 6 concurrency or deprecated `onChange` warnings as incidental cleanup.
+Run `scripts/test-voice.sh` and, after building once, `cargo test --locked --manifest-path RustDriver/Cargo.toml`. Run `scripts/test-local-speech.sh /path/to/Build/Products/Debug` to check bundled speech without recording. Rebuilt apps may need Screen Recording and Accessibility reapproved. Do not fix known non-blocking Swift 6 concurrency or deprecated `onChange` warnings as incidental cleanup.
 
 ## Code Style & Conventions
 

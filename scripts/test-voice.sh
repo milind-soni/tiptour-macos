@@ -13,8 +13,8 @@ let package = Package(
     swiftLanguageModes: [.v5]
 )
 SWIFT
-cp TipTour/Voice/{VoiceProvider,OpenAIRealtime,HexSpeech,LiveVoiceClient,GeminiLiveAudioPlayer,PCM16AudioConverter}.swift \
-   TipTour/Perception/LocalTargetContinuity.swift TipTour/Utilities/PushToTalkShortcut.swift "$test_dir/Sources/VoiceCore/"
+cp TipTour/Voice/{VoiceProvider,OpenAIRealtime,LocalSpeechModel,SpeechModelStore,LiveVoiceClient,GeminiLiveAudioPlayer,PCM16AudioConverter}.swift \
+   TipTour/Perception/LocalTargetContinuity.swift TipTour/Utilities/{PushToTalkShortcut,TipTourDefaults}.swift "$test_dir/Sources/VoiceCore/"
 sed 's/@testable import TipTour/@testable import VoiceCore/' \
     TipTourTests/VoiceTests.swift > "$test_dir/Tests/VoiceCoreTests/VoiceTests.swift"
 swift test --package-path "$test_dir"

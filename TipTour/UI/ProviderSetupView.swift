@@ -37,16 +37,8 @@ struct ProviderSetupView: View {
 
 private struct SpeechModelPicker: View {
     @ObservedObject var companionManager: CompanionManager
-    @State private var availableModels = HexSpeechModel.commonModels
-    @State private var refreshID = UUID()
-    @State private var refreshError: String?
-
-    private var models: [HexSpeechModel] {
-        if let selected = companionManager.speechModel, !availableModels.contains(where: { $0.id == selected.id }) {
-            return [selected] + availableModels
-        }
-        return availableModels
-    }
+    @ObservedObject private var store = SpeechModelStore.shared
+    @State private var confirmRemoval = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -55,54 +47,68 @@ private struct SpeechModelPicker: View {
                 Spacer()
                 Picker("Speech input", selection: Binding(
                     get: { companionManager.speechModel?.id ?? "" },
-                    set: { identifier in companionManager.selectSpeechModel(models.first { $0.id == identifier }) }
+                    set: { identifier in
+                        store.clearError()
+                        companionManager.selectSpeechModel(LocalSpeechModel.catalog.first { $0.id == identifier })
+                    }
                 )) {
                     Text("Direct audio").tag("")
                     Divider()
-                    ForEach(models) { model in
-                        Text("Hex · \(model.name)" + (model.installed == false ? " (download in Hex)" : ""))
+                    ForEach(LocalSpeechModel.catalog) { model in
+                        Text(model.name + (model.isBundled ? " · Built in" : model.isInstalled ? "" : " · \(model.sizeLabel)"))
                             .tag(model.id)
                     }
                 }
                 .labelsHidden()
                 .pointerCursor()
                 .frame(maxWidth: 265)
+                .disabled(store.downloadingID != nil)
             }
-            Text(companionManager.speechModel == nil
-                ? "Press Control + Option to talk. Press again to end the conversation."
-                : "Press Control + Option to record, then again to send. Hex transcribes on this Mac. Only the transcript goes to \(companionManager.voiceProvider.title) for a spoken reply, along with enabled screen context.")
-                .fixedSize(horizontal: false, vertical: true)
-            HStack {
-                if HexSpeech.executable == nil {
-                    Link("Get Hex ↗", destination: URL(string: "https://github.com/anomalyco/hex/releases")!)
-                        .pointerCursor()
-                } else {
-                    Button("Open Hex ↗") {
-                        if let executable = HexSpeech.executable, executable.path.contains(".app/") {
-                            NSWorkspace.shared.open(executable.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent())
-                        } else {
-                            NSWorkspace.shared.open(URL(string: "https://github.com/anomalyco/hex/releases")!)
-                        }
-                    }.pointerCursor()
-                    Button("Refresh models") { refreshID = UUID() }.pointerCursor()
+            if let model = companionManager.speechModel {
+                Text("Press Control + Option to record, then again to send. Audio stays on this Mac. \(companionManager.voiceProvider.title) receives the transcript and enabled screen context for a spoken reply.")
+                    .fixedSize(horizontal: false, vertical: true)
+                if !model.isBundled { modelControls(model) }
+                if let error = store.errorMessage {
+                    Text(error).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
                 }
+            } else {
+                Text("Press Control + Option to talk. Press again to end the conversation.")
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            .buttonStyle(.link)
-            if let refreshError { Text(refreshError).fixedSize(horizontal: false, vertical: true) }
         }
         .font(.system(size: 12))
         .foregroundStyle(DS.Colors.textSecondary)
         .padding(15)
         .background(DS.Colors.surface1, in: RoundedRectangle(cornerRadius: 10))
-        .task(id: refreshID) {
-            guard HexSpeech.executable != nil else { return }
-            do {
-                availableModels = try await HexSpeech.listModels()
-                refreshError = nil
-            } catch {
-                if !Task.isCancelled { refreshError = error.localizedDescription }
+    }
+
+    @ViewBuilder
+    private func modelControls(_ model: LocalSpeechModel) -> some View {
+        HStack {
+            if store.downloadingID == model.id {
+                ProgressView(value: store.progress).controlSize(.small)
+                Text(store.progress == 1 ? "Verifying…" : store.progress.formatted(.percent))
+                    .monospacedDigit()
+                Button("Cancel", action: store.cancel).pointerCursor()
+            } else {
+                Link("Model details ↗", destination: model.sourceURL).pointerCursor()
+                Spacer()
+                if model.isInstalled {
+                    Button("Remove \(model.sizeLabel)") { confirmRemoval = true }
+                        .pointerCursor()
+                        .confirmationDialog("Remove \(model.name) from this Mac?", isPresented: $confirmRemoval) {
+                            Button("Remove", role: .destructive) {
+                                store.remove(model)
+                                if store.errorMessage == nil { companionManager.selectSpeechModel(.bundled) }
+                            }.pointerCursor()
+                        }
+                } else {
+                    Button("Download \(model.sizeLabel)") { store.download(model) }
+                        .buttonStyle(.borderedProminent).pointerCursor()
+                }
             }
         }
+        .buttonStyle(.link)
     }
 }
 

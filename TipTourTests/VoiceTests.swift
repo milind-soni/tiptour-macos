@@ -119,16 +119,47 @@ struct VoiceTests {
         #expect(payload == decoded)
     }
 
-    @Test func hexAcceptsInstalledAndCustomModelsAndRejectsSilence() throws {
-        func reply(_ json: String) throws -> HexReply {
-            try JSONDecoder().decode(HexReply.self, from: Data(json.utf8))
+    @Test func localSpeechCatalogUsesUniquePathsAndPinnedWeights() {
+        let catalog = LocalSpeechModel.catalog
+        #expect(catalog.filter(\.isBundled) == [.bundled])
+        #expect(Set(catalog.map(\.id)).count == catalog.count)
+        #expect(Set(catalog.map(\.fileURL)).count == catalog.count)
+        #expect(catalog.contains { $0.id == "parakeet_v3" })
+        #expect(catalog.contains { $0.id == "whisper_large_v3_turbo" })
+        for model in catalog {
+            #expect(model.downloadURL.host == "huggingface.co")
+            #expect(model.downloadURL.path.hasSuffix("/resolve/\(model.revision)/\(model.filename)"))
+            #expect(model.revision.count == 40 && model.revision.allSatisfy(\.isHexDigit))
+            #expect(model.sha256.count == 64 && model.sha256.allSatisfy(\.isHexDigit))
+            #expect(model.byteCount > 0)
         }
-        let catalog = try reply(#"{"status":"models","models":[{"id":"custom-aaa","name":"Whisper","installed":true}]}"#)
-        #expect(catalog.models?.first?.id == "custom-aaa")
-        #expect(try reply(#"{"status":"transcript","text":"  Open Notes  "}"#).transcript() == "Open Notes")
-        #expect(throws: VoiceFailure.self) { try reply(#"{"status":"error","code":"no-speech"}"#).transcript() }
-        #expect(throws: VoiceFailure.self) { try reply(#"{"status":"transcript","text":" "}"#).transcript() }
-        #expect(throws: VoiceFailure.self) { try reply(#"{"status":"error","code":"model-unavailable"}"#).transcript() }
+    }
+
+    @Test func localSpeechModelRejectsTruncatedAndCorruptDownloads() throws {
+        let model = LocalSpeechModel(id: "fixture", name: "Fixture", filename: "test.gguf",
+            repository: "fixture", revision: "test", byteCount: 3,
+            sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        let location = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: location) }
+        try Data("abc".utf8).write(to: location)
+        try model.verify(at: location)
+        for invalid in ["ab", "abd"] {
+            try Data(invalid.utf8).write(to: location)
+            #expect(throws: VoiceFailure.self) { try model.verify(at: location) }
+        }
+    }
+
+    @Test func migrationKeepsLocalAudioLocal() throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        #expect(TipTourDefaults.loadSpeechModel(from: defaults) == nil)
+        defaults.set(Data(#"{"id":"parakeet_v3","name":"Old title"}"#.utf8), forKey: "hexSpeechModel")
+        #expect(TipTourDefaults.loadSpeechModel(from: defaults)?.id == "parakeet_v3")
+        #expect(defaults.string(forKey: "localSpeechModelID") == "parakeet_v3")
+        #expect(defaults.data(forKey: "hexSpeechModel") == nil)
+        defaults.set("unknown-id", forKey: "localSpeechModelID")
+        #expect(TipTourDefaults.loadSpeechModel(from: defaults) == .bundled)
     }
 
     @Test func targetContinuityAllowsJitterButRejectsDifferentControls() {
