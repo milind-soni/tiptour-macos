@@ -6,6 +6,10 @@ if ! command -v cargo >/dev/null; then
     echo "error: Install Rust 1.97.1 with rustup before building TipTour." >&2
     exit 1
 fi
+if ! command -v cmake >/dev/null; then
+    echo "error: Install CMake to build local speech support." >&2
+    exit 1
+fi
 version=0.76.3
 digest=559349d1270b7de4ca7805f30aaf694c0320fe815c63e555ece7697dbcc38b70
 cache="$PWD/.build/cua"
@@ -47,3 +51,4 @@ done
 output="${BUILT_PRODUCTS_DIR:-$cache}"
 mkdir -p "$output"
 lipo -create "${libraries[@]}" -output "$output/libtiptour_driver.a"
+scripts/bundle-speech.sh

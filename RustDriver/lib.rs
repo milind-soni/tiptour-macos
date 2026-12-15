@@ -1,3 +1,4 @@
+mod speech;
 use cua_driver_core::security_prompt::PromptInput;
 use platform_macos::{input, security_prompt};
 use std::ffi::{c_char, CStr};

@@ -9,6 +9,7 @@ path = "lib.rs"
 crate-type = ["staticlib"]
 
 [dependencies]
+transcribe-cpp = { git = "https://github.com/anomalyco/transcribe.cpp", rev = "60bed89dab84f7c1fddc3a17ad7fa8a27ddfba19" }
 serde_json = "1"
 tokio = { version = "1", features = ["rt", "time"] }
 platform-macos = { path = "../.build/cua/rust/crates/platform-macos", version = "=0.76.3" }

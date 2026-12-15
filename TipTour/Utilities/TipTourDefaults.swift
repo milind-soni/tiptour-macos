@@ -45,15 +45,26 @@ enum TipTourDefaults {
         set { UserDefaults.standard.set(newValue.rawValue, forKey: "voiceProvider") }
     }
 
-    static var speechModel: HexSpeechModel? {
-        get {
-            guard let data = UserDefaults.standard.data(forKey: "hexSpeechModel") else { return nil }
-            return try? JSONDecoder().decode(HexSpeechModel.self, from: data)
-        }
+    static var speechModel: LocalSpeechModel? {
+        get { loadSpeechModel(from: .standard) }
         set {
-            let data = newValue.flatMap { try? JSONEncoder().encode($0) }
-            UserDefaults.standard.set(data, forKey: "hexSpeechModel")
+            UserDefaults.standard.set(newValue?.id, forKey: "localSpeechModelID")
+            UserDefaults.standard.removeObject(forKey: "hexSpeechModel")
         }
+    }
+
+    static func loadSpeechModel(from defaults: UserDefaults) -> LocalSpeechModel? {
+        if let identifier = defaults.string(forKey: "localSpeechModelID") {
+            return LocalSpeechModel.catalog.first { $0.id == identifier } ?? .bundled
+        }
+        // Preserve local input when upgrading, including for unrecognized imports.
+        guard let data = defaults.data(forKey: "hexSpeechModel") else { return nil }
+        let previous = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        let identifier = previous?["id"] as? String
+        let model = LocalSpeechModel.catalog.first { $0.id == identifier } ?? .bundled
+        defaults.set(model.id, forKey: "localSpeechModelID")
+        defaults.removeObject(forKey: "hexSpeechModel")
+        return model
     }
 
     static var hasCompletedOnboarding: Bool {
