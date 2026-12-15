@@ -8,6 +8,15 @@ Press **Control + Option** and speak. TipTour opens a small floating panel above
   <img src="docs/voice.png" alt="TipTour voice panel showing a live transcript and stop button" width="239" />
 </p>
 
+## Install
+
+**[Download TipTour for Mac](https://github.com/milind-soni/tiptour-releases/releases/latest/download/TipTour.dmg)**
+
+1. Open `TipTour.dmg` and drag **TipTour** into **Applications**.
+2. Open TipTour from Applications. It appears in the menu bar.
+
+TipTour is signed and notarized by Apple, so it opens without a security warning. It needs macOS 14.2 or later and a Mac with Apple silicon (M1 or newer). Earlier versions are on the [releases page](https://github.com/milind-soni/tiptour-releases/releases).
+
 ## Set up voice
 
 1. Open TipTour from the Mac menu bar. Choose **OpenAI** or **Gemini** and save your own [OpenAI](https://platform.openai.com/api-keys) or [Gemini](https://aistudio.google.com/apikey) API key in macOS Keychain.
