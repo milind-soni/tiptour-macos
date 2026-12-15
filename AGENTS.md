@@ -6,8 +6,10 @@ This file is the source of truth for coding agents; CLAUDE.md is a symlink.
 
 TipTour is a voice-only menu bar app for macOS 14.2+ (`LSUIElement=true`). Control + Option opens a nonactivating popup on the cursor display and starts listening. Escape and the stop button cancel the session. Control + Shift paints focus context.
 
-- Settings → Voice selects Gemini 4 Live (`gemini-4-live`) or OpenAI GPT-Realtime-2.1 (`gpt-realtime-2.1`). Gemini is the default. Use only the user's macOS Keychain key for the selected provider. Report save and removal failures accurately. Never read keys from environment variables, siblings or a hosted service.
-- Direct audio opens the microphone before the socket handshake. The next shortcut ends the conversation. With an on-device model selected, the next shortcut submits one local recording for transcription. Only the transcript and enabled context go to the provider for a spoken reply.
+- Settings → Voice offers conversational Gemini 4 Live (`gemini-4-live`) or OpenAI GPT-Realtime-2.1 (`gpt-realtime-2.1`). Gemini is the default. Use macOS Keychain for API keys. Report save and removal failures accurately. Never read keys from environment variables, siblings or a hosted service.
+- JEV and ChatGPT are voice-only control selectors. JEV uses TypeSafe `jev-latest` (existing `jevAPIKey`) or OpenRouter `typesafe/jev-1.14` (separate `openRouterAPIKey`). ChatGPT uses a signed-in native Codex CLI in an ephemeral read-only session. Never read login files or pass API keys to the CLI. Keep tool access disabled and reject unexpected tool events.
+- Control selectors require local speech, defaulting to bundled Whisper Tiny. Detect YOLO/OCR targets during speech, submit once on a pause or second shortcut, and send only the transcript and labeled control choices with positions. Validate the chosen ID, original app and fresh overlapping detection before acting. Keep one action per request. Point only when requested or Auto-click is off.
+- Direct audio opens the microphone before the socket handshake. The next shortcut ends the conversation. For Gemini and OpenAI with an on-device model selected, the next shortcut submits one local recording for transcription. Only the transcript and enabled context go to the provider for a spoken reply.
 - Setup requires the selected provider's key, Microphone, Accessibility, Screen Recording, and Screen Content. Remote Screenshots controls off-device images independently of local grounding. The CUA switch gates input. Auto-click off allows point-only guidance.
 - Business Hand and Neko are mutually exclusive pointer styles for guidance. Keep the desktop clear between requests.
 - No text input mode, hosted proxy, separate planner, image generation, or video capture pipeline is bundled. Do not introduce them without a request.
@@ -27,7 +29,7 @@ TipTour is a voice-only menu bar app for macOS 14.2+ (`LSUIElement=true`). Contr
 
 | File | Purpose |
 | --- | --- |
-| `TipTour/App/CompanionManager.swift` | Session, permissions, context, provider coordination and tool handling (~2,400 lines) |
+| `TipTour/App/CompanionManager.swift` | Session, permissions, context, provider coordination and tool handling (~2,520 lines) |
 | `TipTour/Core/TipTourEngine.swift` | Grounding, execution, validation and harness facade |
 | `TipTour/Perception/LocalTargetContinuity.swift` | Validate detection geometry across refreshes (~20 lines) |
 | `TipTour/Actions/ActionExecutor.swift` | Driver gates, target pinning, selection and clipboard protections (~970 lines) |
@@ -36,7 +38,9 @@ TipTour is a voice-only menu bar app for macOS 14.2+ (`LSUIElement=true`). Contr
 | `RustDriver/TipTourDriver.h` | Input and speech bridge declarations (~20 lines) |
 | `RustDriver/Cargo.toml` | Locked static library dependencies (~20 lines) |
 | `scripts/build-driver.sh` | Download verified source and build each architecture (~55 lines) |
-| `TipTour/Voice/VoiceProvider.swift` | Model IDs, Keychain names, rates and events (~40 lines) |
+| `TipTour/Voice/VoiceProvider.swift` | Model IDs, JEV routes, Keychain names, rates and events (~90 lines) |
+| `TipTour/Voice/VoiceDecision.swift` | Pause detection, bounded screen choices and JEV API (~150 lines) |
+| `TipTour/Voice/CodexDecision.swift` | Codex sign-in checks and constrained structured control selection (~155 lines) |
 | `TipTour/Voice/LiveVoiceSession.swift` | Mic, playback, screenshot and tool lifecycle (~770 lines) |
 | `TipTour/Voice/LiveVoiceClient.swift` | WebSockets, shared tools and Gemini protocol (~630 lines) |
 | `TipTour/Voice/OpenAIRealtime.swift` | Realtime setup, events and function results (~75 lines) |
@@ -48,12 +52,12 @@ TipTour is a voice-only menu bar app for macOS 14.2+ (`LSUIElement=true`). Contr
 | `scripts/test-local-speech.sh` | Synthetic speech test with the built library and bundled weights (~40 lines) |
 | `TipTour/Voice/PCM16AudioConverter.swift` | Downmix and resample capture buffers (~165 lines) |
 | `TipTour/UI/VoicePanel.swift` | Reactive floating transcript, send, stop and Escape handling (~175 lines) |
-| `TipTour/UI/ProviderSetupView.swift` | Provider selection, key editor and local model picker (~250 lines) |
+| `TipTour/UI/ProviderSetupView.swift` | Provider selection, credential setup and local model picker (~290 lines) |
 | `TipTour/UI/CompanionPanelView.swift` | Setup, start/stop, quick controls and menu utilities (~275 lines) |
 | `TipTour/UI/TipTourSettingsView.swift` | Voice, actions, privacy, permissions and appearance (~340 lines) |
 | `TipTour/UI/BusinessHandCursorView.swift` | Pointer rendering and motion (~90 lines) |
 | `TipTour/Utilities/KeychainStore.swift` | Device-local provider credentials (~100 lines) |
-| `TipTourTests/VoiceTests.swift` | Protocol, offline audio, shortcut model validation, migration and targeting tests (~180 lines) |
+| `TipTourTests/VoiceTests.swift` | Voice protocols, speech, decision providers and target continuity tests (~280 lines) |
 | `scripts/test-voice.sh` | Isolated Swift test package (~20 lines) |
 
 See `docs/source-layout.md` for other directories.

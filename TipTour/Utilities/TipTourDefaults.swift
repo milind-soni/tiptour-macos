@@ -45,6 +45,11 @@ enum TipTourDefaults {
         set { UserDefaults.standard.set(newValue.rawValue, forKey: "voiceProvider") }
     }
 
+    static var jevRoute: JevRoute {
+        get { JevRoute(rawValue: UserDefaults.standard.string(forKey: "jevRoute") ?? "") ?? .typeSafe }
+        set { UserDefaults.standard.set(newValue.rawValue, forKey: "jevRoute") }
+    }
+
     static var speechModel: LocalSpeechModel? {
         get { loadSpeechModel(from: .standard) }
         set {

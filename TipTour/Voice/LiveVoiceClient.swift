@@ -60,6 +60,7 @@ final class LiveVoiceClient: @unchecked Sendable {
     /// Waits until the server responds with setupComplete before returning.
     /// Throws if connection or setup fails.
     func connect(apiKey: String, systemPrompt: String) async throws {
+        guard !provider.selectsControls else { throw VoiceFailure("Choose a live voice provider.") }
         guard !isConnected else {
             print("[Voice] Already connected — ignoring connect()")
             return

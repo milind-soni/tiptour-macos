@@ -17,26 +17,63 @@ enum CompanionVoiceState {
 @MainActor
 final class CompanionManager: ObservableObject {
     @Published private(set) var voiceProvider = TipTourDefaults.voiceProvider
-    @Published private(set) var speechModel = TipTourDefaults.speechModel
+    @Published private(set) var jevRoute = TipTourDefaults.jevRoute
+    @Published private(set) var codexStatus = "Checking sign-in…"
+    @Published private var preferredSpeechModel = TipTourDefaults.speechModel
+    var speechModel: LocalSpeechModel? { voiceProvider.speechInput(preferredSpeechModel) }
+    private var loginCheck: Task<Void, Never>?
+    private var decisionApp: NSRunningApplication?
+    private var decisionStarted = Date.distantPast
     @Published private(set) var hasVoiceKey = false
     @Published private(set) var hasCompletedOnboarding = TipTourDefaults.hasCompletedOnboarding
     @Published private(set) var voiceError: String?
 
     func refreshProviderKeyStatus() {
-        hasVoiceKey = !(KeychainStore.get(forKey: voiceProvider.keyName) ?? "").isEmpty
+        loginCheck?.cancel()
+        if voiceProvider == .chatGPT {
+            codexStatus = "Checking sign-in…"
+            loginCheck = Task {
+                do {
+                    try await CodexDecision.checkLogin()
+                    try Task.checkCancellation()
+                    codexStatus = "Signed in with ChatGPT"
+                    hasVoiceKey = true
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    codexStatus = error.localizedDescription
+                    hasVoiceKey = false
+                    if voiceState != .idle { stopVoiceSession() }
+                }
+            }
+            return
+        }
+        let keyName = voiceProvider == .jev ? jevRoute.keyName : voiceProvider.keyName
+        hasVoiceKey = !(KeychainStore.get(forKey: keyName) ?? "").isEmpty
         if !hasVoiceKey, voiceState != .idle { stopVoiceSession() }
+    }
+
+    func waitForProviderCheck() async {
+        await loginCheck?.value
     }
 
     func selectVoiceProvider(_ provider: VoiceProvider) {
         guard voiceState == .idle else { return }
+        if provider == .chatGPT && voiceProvider != provider { hasVoiceKey = false }
         voiceProvider = provider
         TipTourDefaults.voiceProvider = provider
         refreshProviderKeyStatus()
     }
 
+    func selectJevRoute(_ route: JevRoute) {
+        guard voiceState == .idle, voiceProvider == .jev else { return }
+        jevRoute = route
+        TipTourDefaults.jevRoute = route
+        refreshProviderKeyStatus()
+    }
+
     func selectSpeechModel(_ model: LocalSpeechModel?) {
         guard voiceState == .idle else { return }
-        speechModel = model
+        preferredSpeechModel = model
         TipTourDefaults.speechModel = model
     }
 
@@ -107,7 +144,7 @@ final class CompanionManager: ObservableObject {
 
     private var voiceStartTask: Task<Void, Never>?
     private var shouldRunNativeDetection: Bool {
-        isAccurateGroundingEnabled || isDetectionOverlayEnabled
+        isAccurateGroundingEnabled || isDetectionOverlayEnabled || decisionApp != nil
     }
 
     private lazy var engineFacade = TipTourEngine(
@@ -2273,6 +2310,10 @@ final class CompanionManager: ObservableObject {
                     guard self.voiceSessionID == voiceSessionID else { return }
                     self.recording = nil
                     lastTranscript = transcript
+                    if voiceProvider.selectsControls {
+                        try await selectSpokenControl(transcript: transcript, sessionID: voiceSessionID)
+                        return
+                    }
                     let context = lastFocusHighlightContext.map {
                         focusHighlightContextPrompt($0, capture: nil, shouldAskForAcknowledgement: false)
                     } ?? lastHoverWindowContext.map(hoverWindowContextPrompt)
@@ -2319,13 +2360,35 @@ final class CompanionManager: ObservableObject {
                     let recording = try LocalVoiceRecording()
                     self.recording = recording
                     voiceState = .listening
+                    if voiceProvider.selectsControls {
+                        guard let targetApp = NSWorkspace.shared.frontmostApplication,
+                              targetApp.processIdentifier != ProcessInfo.processInfo.processIdentifier else {
+                            throw VoiceFailure("Switch to the app you want to control and try again.")
+                        }
+                        decisionApp = targetApp
+                        decisionStarted = Date()
+                        AccessibilityTreeResolver.userTargetAppOverride = targetApp
+                        scheduleNativeDetectionOverlayRefresh(reason: "spoken control", debounceNanoseconds: 0)
+                    } else {
+                        prepareVoiceContext()
+                    }
                     recordingMeter = Task {
-                        while !Task.isCancelled {
+                        var pause = CommandPauseDetector()
+                        while !Task.isCancelled, self.voiceSessionID == sessionID {
                             currentAudioPowerLevel = recording.level
+                            if voiceProvider.selectsControls {
+                                if pause.shouldSubmit(level: currentAudioPowerLevel, at: recording.duration) {
+                                    toggleVoice()
+                                    return
+                                }
+                                if recording.duration >= 30 {
+                                    showVoiceError(VoiceFailure("No clear pause detected. Try a short command."))
+                                    return
+                                }
+                            }
                             try? await Task.sleep(for: .milliseconds(40))
                         }
                     }
-                    prepareVoiceContext()
                 } else {
                     try await makeBackend().start()
                 }
@@ -2333,6 +2396,61 @@ final class CompanionManager: ObservableObject {
                 if voiceSessionID == sessionID { showVoiceError(error) }
             }
         }
+    }
+
+    private func selectSpokenControl(transcript: String, sessionID: UUID) async throws {
+        guard let app = decisionApp, !app.isTerminated,
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier else {
+            throw VoiceFailure("The active app changed. Try again.")
+        }
+        // Reuse the detection that started with the microphone. A long utterance needs a newer frame.
+        await detectionOverlayTask?.value
+        try Task.checkCancellation()
+        var targets = LocalPerceptionTargetCache.shared.currentTargets(updatedAfter: decisionStarted)
+        if targets.isEmpty || (targets.first?.cacheAgeMs ?? 0) > 2500 {
+            let refreshedAt = Date()
+            await refreshNativeDetectionOverlay(reason: "spoken control refresh")
+            targets = LocalPerceptionTargetCache.shared.currentTargets(updatedAfter: refreshedAt)
+        }
+        try Task.checkCancellation()
+        guard voiceSessionID == sessionID, app.isActive else { throw VoiceFailure("The active app changed. Try again.") }
+        let choices = try VoiceChoices(transcript: transcript, candidates: targets.map {
+            VoiceChoices.Candidate(id: $0.id, label: $0.label, source: $0.source, box: $0.normalizedBox2D)
+        })
+        let decision: VoiceDecision
+        if voiceProvider == .jev {
+            let key = KeychainStore.get(forKey: jevRoute.keyName) ?? ""
+            decision = try await JevDecision.choose(choices, route: jevRoute, key: key)
+        } else {
+            decision = try await CodexDecision.choose(choices)
+        }
+        try Task.checkCancellation()
+        let targetID = try choices.targetID(for: decision)
+        guard voiceSessionID == sessionID, !app.isTerminated, app.isActive,
+              let target = targets.first(where: { $0.id == targetID }) else {
+            throw VoiceFailure("The target changed. Try again.")
+        }
+        let execute = decision.action != .point && isAutopilotEnabled && isCuaActionDriverEnabled
+        lastTranscript = target.label
+        let result = await tipTourEngine.runPointerAction(PointerActionRequest(
+            goal: transcript, app: app.bundleIdentifier ?? app.localizedName,
+            actionType: WorkflowStep.StepType.normalized(from: decision.action.rawValue),
+            targetLabel: target.label, targetID: target.id, targetMark: nil,
+            execute: execute, allowScreenshotPlanning: false, validateStateChange: true,
+            traceID: TipTourActionTrace.makeID(source: voiceProvider.rawValue)
+        ), voiceTarget: (app.processIdentifier, target))
+        try Task.checkCancellation()
+        guard voiceSessionID == sessionID else { return }
+        guard result.ok else { throw VoiceFailure(result.message ?? "The control changed. Try again.") }
+        if !execute, let matched = result.targets.first(where: { $0.id == result.plannedStep?.targetID }),
+           matched.globalCenter.count == 2, matched.displayFrame.count == 4 {
+            let frame = matched.displayFrame
+            detectedElementScreenLocation = CGPoint(x: matched.globalCenter[0], y: matched.globalCenter[1])
+            detectedElementDisplayFrame = CGRect(x: frame[0], y: frame[1], width: frame[2] - frame[0], height: frame[3] - frame[1])
+            detectedElementBubbleText = matched.label
+            try await Task.sleep(for: .seconds(2))
+        }
+        if voiceSessionID == sessionID { endVoiceSession(cancelWorkflow: false) }
     }
 
     private func prepareVoiceContext() {
@@ -2374,6 +2492,11 @@ final class CompanionManager: ObservableObject {
 
     private func endVoiceSession(cancelWorkflow: Bool) {
         voiceSessionID = nil
+        if decisionApp != nil {
+            decisionApp = nil
+            clearDetectedElementLocation()
+            if !shouldRunNativeDetection { stopNativeDetection() }
+        }
         voiceStartTask?.cancel()
         voiceStartTask = nil
         recordingMeter?.cancel()

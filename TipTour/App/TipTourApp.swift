@@ -50,8 +50,11 @@ final class CompanionAppDelegate: NSObject, NSApplicationDelegate {
         self.harnessServer = harnessServer
         // Auto-open the panel if the user still needs to do something:
         // either they haven't onboarded yet, or permissions were revoked.
-        if !companionManager.hasCompletedOnboarding || !companionManager.hasVoiceKey || !companionManager.allPermissionsGranted {
-            menuBarPanelManager?.showPanelOnLaunch()
+        Task {
+            await companionManager.waitForProviderCheck()
+            if !companionManager.hasCompletedOnboarding || !companionManager.hasVoiceKey || !companionManager.allPermissionsGranted {
+                menuBarPanelManager?.showPanelOnLaunch()
+            }
         }
         registerAsLoginItemIfNeeded()
         // Sparkle auto-update — only kicks in once SUFeedURL and

@@ -72,6 +72,8 @@ final class LocalVoiceRecording {
         }
     }
 
+    var duration: TimeInterval { recorder.currentTime }
+
     var level: CGFloat {
         recorder.updateMeters()
         return CGFloat(pow(10, recorder.averagePower(forChannel: 0) / 20))

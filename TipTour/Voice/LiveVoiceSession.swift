@@ -464,6 +464,7 @@ final class LiveVoiceSession: ObservableObject {
 
     private func fetchAPIKey() throws -> String {
         let provider = liveClient.provider
+        guard !provider.selectsControls else { throw VoiceFailure("Choose a live voice provider.") }
         guard let key = KeychainStore.get(forKey: provider.keyName), !key.isEmpty else {
             throw VoiceFailure("Add your \(provider.title) API key in Settings → Voice.")
         }
