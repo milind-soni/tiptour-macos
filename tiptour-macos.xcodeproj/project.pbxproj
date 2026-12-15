@@ -9,7 +9,6 @@
 /* Begin PBXBuildFile section */
 		AA00BB032F6500030039DA55 /* Sparkle in Frameworks */ = {isa = PBXBuildFile; productRef = AA00BB022F6500020039DA55 /* Sparkle */; };
 		AA00BB062F6500060039DA55 /* PostHog in Frameworks */ = {isa = PBXBuildFile; productRef = AA00BB052F6500050039DA55 /* PostHog */; };
-		AA00BB0B2F65000B0039DA55 /* CuaDriverCore in Frameworks */ = {isa = PBXBuildFile; productRef = AA00BB0A2F65000A0039DA55 /* CuaDriverCore */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -60,7 +59,6 @@
 			files = (
 				AA00BB032F6500030039DA55 /* Sparkle in Frameworks */,
 				AA00BB062F6500060039DA55 /* PostHog in Frameworks */,
-				AA00BB0B2F65000B0039DA55 /* CuaDriverCore in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -103,11 +101,32 @@
 		};
 /* End PBXGroup section */
 
+/* Begin PBXShellScriptBuildPhase section */
+		AA00BB0C2F65000C0039DA55 /* Build Rust CUA */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = ();
+			inputPaths = (
+				"$(SRCROOT)/scripts/build-driver.sh",
+				"$(SRCROOT)/RustDriver/Cargo.toml",
+				"$(SRCROOT)/RustDriver/Cargo.lock",
+				"$(SRCROOT)/RustDriver/lib.rs",
+			);
+			name = "Build Rust CUA";
+			outputPaths = ("$(BUILT_PRODUCTS_DIR)/libtiptour_driver.a",);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/bash;
+			shellScript = "\"$SRCROOT/scripts/build-driver.sh\"\n";
+		};
+/* End PBXShellScriptBuildPhase section */
+
 /* Begin PBXNativeTarget section */
 		28F22CBE2F56440300A0FC59 /* tiptour-macos */ = {
 			isa = PBXNativeTarget;
 			buildConfigurationList = 28F22CE02F56440300A0FC59 /* Build configuration list for PBXNativeTarget "tiptour-macos" */;
 			buildPhases = (
+				AA00BB0C2F65000C0039DA55 /* Build Rust CUA */,
 				28F22CBB2F56440300A0FC59 /* Sources */,
 				28F22CBC2F56440300A0FC59 /* Frameworks */,
 				28F22CBD2F56440300A0FC59 /* Resources */,
@@ -123,7 +142,6 @@
 			packageProductDependencies = (
 				AA00BB022F6500020039DA55 /* Sparkle */,
 				AA00BB052F6500050039DA55 /* PostHog */,
-				AA00BB0A2F65000A0039DA55 /* CuaDriverCore */,
 			);
 			productName = TipTour;
 			productReference = 28F22CBF2F56440300A0FC59 /* TipTour.app */;
@@ -210,7 +228,6 @@
 			packageReferences = (
 				AA00BB012F6500010039DA55 /* XCRemoteSwiftPackageReference "Sparkle" */,
 				AA00BB042F6500040039DA55 /* XCRemoteSwiftPackageReference "posthog-ios" */,
-				AA00BB092F6500090039DA55 /* XCRemoteSwiftPackageReference "cua" */,
 			);
 			preferredProjectObjectVersion = 77;
 			productRefGroup = 28F22CC02F56440300A0FC59 /* Products */;
@@ -422,9 +439,10 @@
 				ENABLE_PREVIEWS = YES;
 				ENABLE_USER_SELECTED_FILES = readonly;
 				GENERATE_INFOPLIST_FILE = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				OTHER_LDFLAGS = ("$(inherited)", "$(BUILT_PRODUCTS_DIR)/libtiptour_driver.a", "-lc++", "-lz", "-framework", Carbon,);
+				SWIFT_OBJC_BRIDGING_HEADER = RustDriver/TipTourDriver.h;
 				INFOPLIST_FILE = TipTour/Info.plist;
-				INFOPLIST_KEY_AnthropicAPIURL = "https://api.anthropic.com/v1/messages";
-				INFOPLIST_KEY_AnthropicModel = "claude-sonnet-4-6";
 				INFOPLIST_KEY_CFBundleDisplayName = TipTour;
 				INFOPLIST_KEY_CFBundleName = TipTour;
 				INFOPLIST_KEY_NSHumanReadableCopyright = "";
@@ -464,9 +482,10 @@
 				ENABLE_PREVIEWS = YES;
 				ENABLE_USER_SELECTED_FILES = readonly;
 				GENERATE_INFOPLIST_FILE = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				OTHER_LDFLAGS = ("$(inherited)", "$(BUILT_PRODUCTS_DIR)/libtiptour_driver.a", "-lc++", "-lz", "-framework", Carbon,);
+				SWIFT_OBJC_BRIDGING_HEADER = RustDriver/TipTourDriver.h;
 				INFOPLIST_FILE = TipTour/Info.plist;
-				INFOPLIST_KEY_AnthropicAPIURL = "https://api.anthropic.com/v1/messages";
-				INFOPLIST_KEY_AnthropicModel = "claude-sonnet-4-6";
 				INFOPLIST_KEY_CFBundleDisplayName = TipTour;
 				INFOPLIST_KEY_CFBundleName = TipTour;
 				INFOPLIST_KEY_NSHumanReadableCopyright = "";
@@ -628,14 +647,6 @@
 				minimumVersion = 3.0.0;
 			};
 		};
-		AA00BB092F6500090039DA55 /* XCRemoteSwiftPackageReference "cua" */ = {
-			isa = XCRemoteSwiftPackageReference;
-			repositoryURL = "https://github.com/trycua/cua.git";
-			requirement = {
-				kind = revision;
-				revision = 6c31427c763fcaf7277e1636772b064a38af9862;
-			};
-		};
 /* End XCRemoteSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
@@ -648,11 +659,6 @@
 			isa = XCSwiftPackageProductDependency;
 			package = AA00BB042F6500040039DA55 /* XCRemoteSwiftPackageReference "posthog-ios" */;
 			productName = PostHog;
-		};
-		AA00BB0A2F65000A0039DA55 /* CuaDriverCore */ = {
-			isa = XCSwiftPackageProductDependency;
-			package = AA00BB092F6500090039DA55 /* XCRemoteSwiftPackageReference "cua" */;
-			productName = CuaDriverCore;
 		};
 /* End XCSwiftPackageProductDependency section */
 	};

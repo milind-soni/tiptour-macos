@@ -7,10 +7,11 @@
 //
 
 import AppKit
-import CuaDriverCore
 import Foundation
 
 enum ActionExecutorError: Error, LocalizedError {
+    case accessibilityRequired
+    case inputRejected
     case targetAppUnavailable
     case unparseableKeyboardShortcut(String)
     case invalidScrollDirection(String)
@@ -19,6 +20,8 @@ enum ActionExecutorError: Error, LocalizedError {
 
     var errorDescription: String? {
         switch self {
+        case .accessibilityRequired: return "Allow Accessibility for TipTour."
+        case .inputRejected: return "CUA could not deliver the requested action."
         case .targetAppUnavailable:
             return "No target app is available for this autopilot action."
         case .unparseableKeyboardShortcut(let shortcutString):
@@ -394,7 +397,7 @@ final class CuaActionDriver: TipTourActionDriver {
         atGlobalScreenPoint globalScreenPoint: CGPoint,
         activatingTargetApp targetApp: NSRunningApplication? = nil
     ) async throws {
-        try AXInput.requireAuthorized()
+        try RustCuaDriver.requireAuthorized()
 
         let targetApplication = try targetApplication(for: targetApp)
         try await activateTargetApplicationIfNeeded(targetApplication)
@@ -402,12 +405,11 @@ final class CuaActionDriver: TipTourActionDriver {
         let targetProcessIdentifier = targetApplication.processIdentifier
         let cuaScreenPoint = convertGlobalAppKitPointToCuaScreenPoint(globalScreenPoint)
 
-        try MouseInput.click(
+        try RustCuaDriver.click(
             at: cuaScreenPoint,
             toPid: targetProcessIdentifier,
             button: .left,
-            count: 1,
-            useFrontmostHIDPath: true
+            count: 1
         )
         print("[ActionExecutor] CUA clicked pid=\(targetProcessIdentifier) at \(cuaScreenPoint)")
         postUserInterfaceActionExecuted()
@@ -441,7 +443,7 @@ final class CuaActionDriver: TipTourActionDriver {
         _ shortcutString: String,
         activatingTargetApp targetApp: NSRunningApplication? = nil
     ) async throws {
-        try AXInput.requireAuthorized()
+        try RustCuaDriver.requireAuthorized()
 
         let targetApplication = try targetApplication(for: targetApp)
         try await activateTargetApplicationIfNeeded(targetApplication)
@@ -449,16 +451,7 @@ final class CuaActionDriver: TipTourActionDriver {
         let targetProcessIdentifier = targetApplication.processIdentifier
         let hotkeyTokens = try normalizedHotkeyTokens(from: shortcutString)
 
-        do {
-            try KeyboardInput.hotkey(
-                hotkeyTokens,
-                toPid: targetProcessIdentifier
-            )
-            print("[ActionExecutor] CUA pressed shortcut \"\(shortcutString)\" on pid=\(targetProcessIdentifier)")
-        } catch {
-            try postKeyboardShortcutUsingQuartz(hotkeyTokens)
-            print("[ActionExecutor] Quartz fallback pressed shortcut \"\(shortcutString)\" on pid=\(targetProcessIdentifier) after CUA failed: \(error.localizedDescription)")
-        }
+        try RustCuaDriver.hotkey(hotkeyTokens, toPid: targetProcessIdentifier)
         postUserInterfaceActionExecuted()
     }
 
@@ -466,7 +459,7 @@ final class CuaActionDriver: TipTourActionDriver {
         _ keyName: String,
         activatingTargetApp targetApp: NSRunningApplication? = nil
     ) async throws {
-        try AXInput.requireAuthorized()
+        try RustCuaDriver.requireAuthorized()
 
         let targetApplication = try targetApplication(for: targetApp)
         try await activateTargetApplicationIfNeeded(targetApplication)
@@ -474,7 +467,7 @@ final class CuaActionDriver: TipTourActionDriver {
 
         if normalizeShortcutToken(keyName) == "delete",
            hasPendingTextReplacementRange(for: targetProcessIdentifier) {
-            let focusedElement = try AXInput.focusedElement(pid: targetProcessIdentifier)
+            let focusedElement = try RustCuaDriver.focusedElement(pid: targetProcessIdentifier)
             try applyPendingTextReplacementRange(
                 processIdentifier: targetProcessIdentifier,
                 focusedElement: focusedElement
@@ -482,16 +475,7 @@ final class CuaActionDriver: TipTourActionDriver {
         }
 
         let normalizedKeyName = normalizeShortcutToken(keyName)
-        do {
-            try KeyboardInput.press(
-                normalizedKeyName,
-                toPid: targetProcessIdentifier
-            )
-            print("[ActionExecutor] CUA pressed key \"\(keyName)\" on pid=\(targetProcessIdentifier)")
-        } catch {
-            try postKeyUsingQuartz(normalizedKeyName)
-            print("[ActionExecutor] Quartz fallback pressed key \"\(keyName)\" on pid=\(targetProcessIdentifier) after CUA failed: \(error.localizedDescription)")
-        }
+        try RustCuaDriver.press(normalizedKeyName, toPid: targetProcessIdentifier)
         postUserInterfaceActionExecuted()
     }
 
@@ -499,7 +483,7 @@ final class CuaActionDriver: TipTourActionDriver {
         _ text: String,
         activatingTargetApp targetApp: NSRunningApplication? = nil
     ) async throws {
-        try AXInput.requireAuthorized()
+        try RustCuaDriver.requireAuthorized()
 
         let targetApplication = try targetApplication(for: targetApp)
         try await activateTargetApplicationIfNeeded(targetApplication)
@@ -507,7 +491,7 @@ final class CuaActionDriver: TipTourActionDriver {
         let targetProcessIdentifier = targetApplication.processIdentifier
 
         if shouldTypeTextUsingPhysicalKeys(text, targetApplication: targetApplication) {
-            try await typeTextUsingPhysicalKeys(text)
+            try await typeTextUsingPhysicalKeys(text, pid: targetProcessIdentifier)
             print("[ActionExecutor] typed skill-directed modal input \"\(text)\" via physical key events on pid=\(targetProcessIdentifier)")
             postUserInterfaceActionExecuted()
             return
@@ -518,14 +502,14 @@ final class CuaActionDriver: TipTourActionDriver {
         )
 
         do {
-            let focusedElement = try AXInput.focusedElement(pid: targetProcessIdentifier)
+            let focusedElement = try RustCuaDriver.focusedElement(pid: targetProcessIdentifier)
             if hasArmedHighlightReplacementRange {
                 try applyPendingTextReplacementRange(
                     processIdentifier: targetProcessIdentifier,
                     focusedElement: focusedElement
                 )
             }
-            try AXInput.setAttribute(
+            try RustCuaDriver.setAttribute(
                 "AXSelectedText",
                 on: focusedElement,
                 value: text as CFString
@@ -551,20 +535,20 @@ final class CuaActionDriver: TipTourActionDriver {
         _ value: String,
         activatingTargetApp targetApp: NSRunningApplication? = nil
     ) async throws {
-        try AXInput.requireAuthorized()
+        try RustCuaDriver.requireAuthorized()
 
         let targetApplication = try targetApplication(for: targetApp)
         try await activateTargetApplicationIfNeeded(targetApplication)
 
         let targetProcessIdentifier = targetApplication.processIdentifier
-        let focusedElement = try AXInput.focusedElement(pid: targetProcessIdentifier)
+        let focusedElement = try RustCuaDriver.focusedElement(pid: targetProcessIdentifier)
 
         if hasPendingTextReplacementRange(for: targetProcessIdentifier) {
             try applyPendingTextReplacementRange(
                 processIdentifier: targetProcessIdentifier,
                 focusedElement: focusedElement
             )
-            try AXInput.setAttribute(
+            try RustCuaDriver.setAttribute(
                 "AXSelectedText",
                 on: focusedElement,
                 value: value as CFString
@@ -574,7 +558,7 @@ final class CuaActionDriver: TipTourActionDriver {
             return
         }
 
-        try AXInput.setAttribute(
+        try RustCuaDriver.setAttribute(
             "AXValue",
             on: focusedElement,
             value: value as CFString
@@ -589,7 +573,7 @@ final class CuaActionDriver: TipTourActionDriver {
         by granularity: String = "line",
         activatingTargetApp targetApp: NSRunningApplication? = nil
     ) async throws {
-        try AXInput.requireAuthorized()
+        try RustCuaDriver.requireAuthorized()
 
         let targetApplication = try targetApplication(for: targetApp)
         try await activateTargetApplicationIfNeeded(targetApplication)
@@ -601,40 +585,34 @@ final class CuaActionDriver: TipTourActionDriver {
         let targetProcessIdentifier = targetApplication.processIdentifier
         let clampedAmount = max(1, min(amount, 50))
         for _ in 0..<clampedAmount {
-            try KeyboardInput.press(keyName, toPid: targetProcessIdentifier)
+            try RustCuaDriver.press(keyName, toPid: targetProcessIdentifier)
         }
         print("[ActionExecutor] CUA scrolled \(direction) via \(clampedAmount)x \(keyName) on pid=\(targetProcessIdentifier)")
         postUserInterfaceActionExecuted()
     }
 
     func openApplication(named applicationName: String) async throws {
-        let launchedApplication = try await AppLauncher.launch(
+        let launchedApplication = try await RustCuaDriver.launch(
             name: applicationName,
             additionalArguments: remoteDebuggingArgumentsIfChromiumBrowser(applicationName)
         )
-        if let runningApplication = NSRunningApplication(processIdentifier: launchedApplication.pid) {
-            try await bringApplicationToForeground(runningApplication)
-        }
-        print("[ActionExecutor] CUA opened app \"\(applicationName)\" pid=\(launchedApplication.pid)")
+        try await bringApplicationToForeground(launchedApplication)
+        print("[ActionExecutor] CUA opened app \"\(applicationName)\" pid=\(launchedApplication.processIdentifier)")
         postUserInterfaceActionExecuted()
     }
 
     func openURL(_ rawURLString: String, preferredApplicationName: String? = nil) async throws {
         let url = normalizedURL(from: rawURLString)
         if let preferredApplicationName, !preferredApplicationName.isEmpty {
-            let launchedApplication = try await AppLauncher.launch(
+            let launchedApplication = try await RustCuaDriver.launch(
                 name: preferredApplicationName,
                 urls: [url],
                 additionalArguments: remoteDebuggingArgumentsIfChromiumBrowser(preferredApplicationName)
             )
-            if let runningApplication = NSRunningApplication(processIdentifier: launchedApplication.pid) {
-                try await bringApplicationToForeground(runningApplication)
-            }
+            try await bringApplicationToForeground(launchedApplication)
         } else {
             let launchedApplication = try await launchDefaultApplication(for: url)
-            if let runningApplication = NSRunningApplication(processIdentifier: launchedApplication.pid) {
-                try await bringApplicationToForeground(runningApplication)
-            }
+            try await bringApplicationToForeground(launchedApplication)
         }
 
         if let scheme = url.scheme?.lowercased(),
@@ -662,10 +640,10 @@ final class CuaActionDriver: TipTourActionDriver {
     private func click(
         atGlobalScreenPoint globalScreenPoint: CGPoint,
         activatingTargetApp targetApp: NSRunningApplication?,
-        button: MouseInput.Button,
+        button: RustCuaDriver.Button,
         count: Int
     ) async throws {
-        try AXInput.requireAuthorized()
+        try RustCuaDriver.requireAuthorized()
 
         let targetApplication = try targetApplication(for: targetApp)
         try await activateTargetApplicationIfNeeded(targetApplication)
@@ -673,12 +651,11 @@ final class CuaActionDriver: TipTourActionDriver {
         let targetProcessIdentifier = targetApplication.processIdentifier
         let cuaScreenPoint = convertGlobalAppKitPointToCuaScreenPoint(globalScreenPoint)
 
-        try MouseInput.click(
+        try RustCuaDriver.click(
             at: cuaScreenPoint,
             toPid: targetProcessIdentifier,
             button: button,
-            count: count,
-            useFrontmostHIDPath: true
+            count: count
         )
         print("[ActionExecutor] CUA \(button.rawValue)-clicked pid=\(targetProcessIdentifier) at \(cuaScreenPoint)")
         postUserInterfaceActionExecuted()
@@ -771,7 +748,7 @@ final class CuaActionDriver: TipTourActionDriver {
             throw ActionExecutorError.highlightedTextRangeUnavailable
         }
 
-        try AXInput.setAttribute(
+        try RustCuaDriver.setAttribute(
             "AXSelectedTextRange",
             on: focusedElement,
             value: selectedRangeValue
@@ -794,7 +771,7 @@ final class CuaActionDriver: TipTourActionDriver {
         pasteboard.writeObjects([stagedTextItem])
 
         do {
-            try KeyboardInput.hotkey(["cmd", "v"], toPid: targetProcessIdentifier)
+            try RustCuaDriver.hotkey(["cmd", "v"], toPid: targetProcessIdentifier)
             try await Task.sleep(nanoseconds: 150_000_000)
             restorePasteboard(pasteboard, items: previousPasteboardItems)
         } catch {
@@ -812,11 +789,11 @@ final class CuaActionDriver: TipTourActionDriver {
             .shouldTypeUsingPhysicalKeys(text) == true
     }
 
-    private func typeTextUsingPhysicalKeys(_ text: String) async throws {
+    private func typeTextUsingPhysicalKeys(_ text: String, pid: pid_t) async throws {
         let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
         for character in trimmedText {
             let keyName = String(character)
-            try postKeyUsingQuartz(keyName)
+            try RustCuaDriver.press(keyName, toPid: pid)
             try await Task.sleep(nanoseconds: 35_000_000)
         }
     }
@@ -859,17 +836,17 @@ final class CuaActionDriver: TipTourActionDriver {
         return URL(string: "https://\(trimmedURLString)") ?? URL(fileURLWithPath: trimmedURLString)
     }
 
-    private func launchDefaultApplication(for url: URL) async throws -> AppInfo {
+    private func launchDefaultApplication(for url: URL) async throws -> NSRunningApplication {
         if let defaultApplicationURL = NSWorkspace.shared.urlForApplication(toOpen: url),
            let bundleIdentifier = Bundle(url: defaultApplicationURL)?.bundleIdentifier {
-            return try await AppLauncher.launch(
+            return try await RustCuaDriver.launch(
                 bundleId: bundleIdentifier,
                 urls: [url],
                 additionalArguments: remoteDebuggingArgumentsIfChromiumBrowser(bundleIdentifier)
             )
         }
 
-        return try await AppLauncher.launch(
+        return try await RustCuaDriver.launch(
             name: "Safari",
             urls: [url]
         )
@@ -938,92 +915,6 @@ final class CuaActionDriver: TipTourActionDriver {
         return modifierTokens + [finalKeyToken]
     }
 
-    private func postKeyboardShortcutUsingQuartz(_ hotkeyTokens: [String]) throws {
-        let modifierTokens = hotkeyTokens.dropLast()
-        guard let finalKeyToken = hotkeyTokens.last else {
-            throw ActionExecutorError.unparseableKeyboardShortcut("")
-        }
-
-        let modifierKeys = try modifierTokens.map { try quartzModifierKey(for: $0) }
-        let finalKeyCode = try quartzKeyCode(for: finalKeyToken)
-        let activeFlags = quartzEventFlags(for: modifierKeys)
-
-        for modifierKey in modifierKeys {
-            postQuartzKeyEvent(
-                keyCode: modifierKey.keyCode,
-                isKeyDown: true,
-                flags: activeFlags
-            )
-        }
-
-        postQuartzKeyEvent(keyCode: finalKeyCode, isKeyDown: true, flags: activeFlags)
-        postQuartzKeyEvent(keyCode: finalKeyCode, isKeyDown: false, flags: activeFlags)
-
-        for modifierKey in modifierKeys.reversed() {
-            postQuartzKeyEvent(
-                keyCode: modifierKey.keyCode,
-                isKeyDown: false,
-                flags: []
-            )
-        }
-    }
-
-    private func postKeyUsingQuartz(_ keyName: String) throws {
-        let keyCode = try quartzKeyCode(for: keyName)
-        postQuartzKeyEvent(keyCode: keyCode, isKeyDown: true, flags: [])
-        postQuartzKeyEvent(keyCode: keyCode, isKeyDown: false, flags: [])
-    }
-
-    private func postQuartzKeyEvent(
-        keyCode: CGKeyCode,
-        isKeyDown: Bool,
-        flags: CGEventFlags
-    ) {
-        let event = CGEvent(
-            keyboardEventSource: CGEventSource(stateID: .hidSystemState),
-            virtualKey: keyCode,
-            keyDown: isKeyDown
-        )
-        event?.flags = flags
-        event?.post(tap: .cghidEventTap)
-    }
-
-    private func quartzModifierKey(for token: String) throws -> QuartzModifierKey {
-        switch token {
-        case "cmd", "command":
-            return QuartzModifierKey(keyCode: 55, flag: .maskCommand)
-        case "shift":
-            return QuartzModifierKey(keyCode: 56, flag: .maskShift)
-        case "option", "alt":
-            return QuartzModifierKey(keyCode: 58, flag: .maskAlternate)
-        case "ctrl", "control":
-            return QuartzModifierKey(keyCode: 59, flag: .maskControl)
-        default:
-            throw ActionExecutorError.unparseableKeyboardShortcut(token)
-        }
-    }
-
-    private func quartzEventFlags(for modifierKeys: [QuartzModifierKey]) -> CGEventFlags {
-        modifierKeys.reduce(CGEventFlags()) { combinedFlags, modifierKey in
-            combinedFlags.union(modifierKey.flag)
-        }
-    }
-
-    private func quartzKeyCode(for keyName: String) throws -> CGKeyCode {
-        let normalizedKeyName = keyName.lowercased()
-        if normalizedKeyName.count == 1,
-           let character = normalizedKeyName.unicodeScalars.first,
-           let keyCode = Self.quartzKeyCodeByCharacter[character] {
-            return keyCode
-        }
-
-        if let keyCode = Self.quartzSpecialKeyCodes[normalizedKeyName] {
-            return keyCode
-        }
-
-        throw ActionExecutorError.unparseableKeyboardShortcut(keyName)
-    }
-
     private func normalizeShortcutToken(_ token: String) -> String {
         let normalizedRawToken = token
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1075,90 +966,5 @@ final class CuaActionDriver: TipTourActionDriver {
         "ctrl",
         "control",
         "fn"
-    ]
-
-    private struct QuartzModifierKey {
-        let keyCode: CGKeyCode
-        let flag: CGEventFlags
-    }
-
-    private static let quartzKeyCodeByCharacter: [UnicodeScalar: CGKeyCode] = [
-        "a": 0,
-        "s": 1,
-        "d": 2,
-        "f": 3,
-        "h": 4,
-        "g": 5,
-        "z": 6,
-        "x": 7,
-        "c": 8,
-        "v": 9,
-        "b": 11,
-        "q": 12,
-        "w": 13,
-        "e": 14,
-        "r": 15,
-        "y": 16,
-        "t": 17,
-        "1": 18,
-        "2": 19,
-        "3": 20,
-        "4": 21,
-        "6": 22,
-        "5": 23,
-        "=": 24,
-        "9": 25,
-        "7": 26,
-        "-": 27,
-        "8": 28,
-        "0": 29,
-        "]": 30,
-        "o": 31,
-        "u": 32,
-        "[": 33,
-        "i": 34,
-        "p": 35,
-        "l": 37,
-        "j": 38,
-        "'": 39,
-        "k": 40,
-        ";": 41,
-        "\\": 42,
-        ",": 43,
-        "/": 44,
-        "n": 45,
-        "m": 46,
-        ".": 47,
-        "`": 50
-    ]
-
-    private static let quartzSpecialKeyCodes: [String: CGKeyCode] = [
-        "return": 36,
-        "enter": 36,
-        "tab": 48,
-        "space": 49,
-        "delete": 51,
-        "escape": 53,
-        "left": 123,
-        "right": 124,
-        "down": 125,
-        "up": 126,
-        "pageup": 116,
-        "pagedown": 121,
-        "home": 115,
-        "end": 119,
-        "forwarddelete": 117,
-        "f1": 122,
-        "f2": 120,
-        "f3": 99,
-        "f4": 118,
-        "f5": 96,
-        "f6": 97,
-        "f7": 98,
-        "f8": 100,
-        "f9": 101,
-        "f10": 109,
-        "f11": 103,
-        "f12": 111
     ]
 }

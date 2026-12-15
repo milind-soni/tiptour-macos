@@ -1,89 +1,11 @@
-//
-//  GeminiLiveClient.swift
-//  TipTour
-//
-//  WebSocket client for Google's Gemini Live API. Single bidirectional
-//  streaming connection that handles voice input, vision input, voice
-//  output, and text transcription in one model — plus in-stream tool
-//  calls for pointing + workflow planning.
-//
-//  Connection lifecycle:
-//  1. connect() opens the WebSocket and sends the initial config message
-//  2. Server responds with {"setupComplete": {}} — only then can we send data
-//  3. sendAudioChunk() streams PCM16 16kHz mono audio (from the mic)
-//  4. sendScreenshot() sends a JPEG frame (max 1 fps per docs)
-//  5. Server streams back audio (PCM16 24kHz), input/output transcripts,
-//     and turn lifecycle events (turnComplete, interrupted, etc.)
-//
-
 import Combine
 import Foundation
 
-/// Events received from the Gemini Live WebSocket.
-enum GeminiLiveEvent {
-    /// Server is ready to receive audio/image/text input
-    case setupComplete
-
-    /// A chunk of PCM16 24kHz audio from the model's voice response
-    case audioChunk(Data)
-
-    /// Partial transcript of what the user said (ASR output)
-    case inputTranscript(String)
-
-    /// Partial transcript of what the model said. Currently unused
-    /// downstream (legacy POINT-tag parser was removed); kept on the
-    /// wire so future tooling — debug overlays, transcript export —
-    /// can subscribe without changing the client.
-    case outputTranscript(String)
-
-    /// Model finished its turn — safe to send new user input
-    case turnComplete
-
-    /// User interrupted the model (barge-in) — discard any queued audio
-    case interrupted
-
-    /// Model called one of our registered tools. The app must invoke the
-    /// tool, then reply with `sendToolResponse(id:name:response:)` before
-    /// Gemini can continue its turn.
-    case toolCall(id: String, name: String, args: [String: Any])
-
-    /// The WebSocket closed without us asking it to (server-initiated,
-    /// network drop, etc.). The session orchestrator listens for this
-    /// and may attempt to reconnect. Distinct from `.error` so the
-    /// session can choose to reconnect-and-stay-alive vs surface a
-    /// fatal failure to the user.
-    case unexpectedDisconnect(Error)
-
-    /// Fatal connection error — client will disconnect
-    case error(Error)
-}
-
-/// Intentionally NOT @MainActor. `sendAudioChunk` is called from the
-/// real-time audio thread (installTap callback) and cannot afford to
-/// hop to main on every buffer — that starves Core Audio and causes
-/// Gemini's voice playback to stutter. Internal state is protected by
-/// `stateLock`. Event callbacks are dispatched to main explicitly.
-final class GeminiLiveClient: @unchecked Sendable {
+final class LiveVoiceClient: @unchecked Sendable {
 
     // MARK: - Configuration
 
-    /// The Gemini Live model ID. Flash-live is the fastest and cheapest.
-    /// 3.1 Flash Live is the newer production-leaning model — faster
-    /// TTFT (~300-500ms), more stable, fewer of the prompt-adherence
-    /// quirks the 2.5 native-audio preview had (double-speak, function-
-    /// call hallucination). See AI Studio reference quickstart.
-    static let modelID = "models/gemini-3.1-flash-live-preview"
-
-    /// Voice name. `gemini-3.1-flash-live-preview` has a different voice
-    /// inventory from 2.5 native-audio — `"Zephyr"` is silently rejected
-    /// by 3.1 (server closes socket before setupComplete). `"Kore"` is
-    /// confirmed working on 3.1 per Google's capability docs.
-    static let defaultVoice = "Kore"
-
-    /// Audio input format: PCM16 16kHz mono, matches what BuddyPCM16AudioConverter produces
-    static let inputSampleRate: Double = 16_000
-
-    /// Audio output format: PCM16 24kHz mono — Gemini always returns this rate
+    let provider: VoiceProvider
     static let outputSampleRate: Double = 24_000
 
     // MARK: - State (protected by stateLock)
@@ -120,11 +42,12 @@ final class GeminiLiveClient: @unchecked Sendable {
 
     /// Callback invoked on every event received from the server.
     /// Dispatched to the main thread before firing so UI code can update safely.
-    var onEvent: ((GeminiLiveEvent) -> Void)?
+    var onEvent: (@MainActor (LiveVoiceEvent) -> Void)?
 
     private let urlSession: URLSession
 
-    init() {
+    init(provider: VoiceProvider) {
+        self.provider = provider
         let configuration = URLSessionConfiguration.default
         configuration.timeoutIntervalForRequest = 60
         configuration.timeoutIntervalForResource = 0  // no overall timeout — conversations can be long
@@ -136,40 +59,58 @@ final class GeminiLiveClient: @unchecked Sendable {
     /// Opens the WebSocket and sends the initial session config.
     /// Waits until the server responds with setupComplete before returning.
     /// Throws if connection or setup fails.
-    func connect(apiKey: String, systemPrompt: String, voice: String = GeminiLiveClient.defaultVoice) async throws {
+    func connect(apiKey: String, systemPrompt: String) async throws {
         guard !isConnected else {
-            print("[GeminiLive] Already connected — ignoring connect()")
+            print("[Voice] Already connected — ignoring connect()")
             return
         }
 
-        let urlString = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=\(apiKey)"
-        guard let url = URL(string: urlString) else {
-            throw NSError(domain: "GeminiLive", code: -1,
-                          userInfo: [NSLocalizedDescriptionKey: "Invalid WebSocket URL"])
+        try Task.checkCancellation()
+        let endpoint = provider == .openAI
+            ? "wss://api.openai.com/v1/realtime?model=\(provider.modelID)"
+            : "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+        guard let url = URL(string: endpoint) else { throw VoiceFailure("Invalid voice endpoint.") }
+        var request = URLRequest(url: url)
+        if provider == .openAI {
+            request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        } else {
+            request.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
         }
-
-        let task = urlSession.webSocketTask(with: url)
+        let task = urlSession.webSocketTask(with: request)
         stateLock.withLock {
-            self.webSocketTask = task
-            self._isConnected = true
-            // Clear the intentional-disconnect flag now that we're starting
-            // a fresh connection. Any close from this point onward is
-            // either user-initiated (sets the flag again) or unexpected.
-            self._wasIntentionallyDisconnected = false
+            webSocketTask = task
+            _isConnected = true
+            _isSetupComplete = false
+            _wasIntentionallyDisconnected = false
         }
+        var ready = false
+        defer { if !ready { disconnect() } }
         task.resume()
-        print("[GeminiLive] WebSocket opened")
+        print("[Voice] WebSocket opened")
 
         // Start the receive loop so we can pick up the setupComplete event
         startReceiveLoop()
 
-        // Send the setup message. This configures the session — model, voice,
-        // response modalities (audio + text transcriptions), system instruction,
-        // automatic voice activity detection, AND the tools Gemini can call.
-        //
-        // Gemini Live has vision + reasoning, so it chooses either one
-        // local computer action directly
-        // without a second planner model or point-at-element path.
+        let setupMessage = setupMessage(systemPrompt: systemPrompt)
+        try await sendJSON(setupMessage)
+
+        // Wait for setupComplete before allowing audio/image input.
+        // The receive loop will flip isSetupComplete and fire the .setupComplete event.
+        let setupDeadline = Date().addingTimeInterval(10)
+        while !isSetupComplete {
+            guard isConnected else { throw VoiceFailure("\(provider.title) disconnected. Check your API key and model access.") }
+            if Date() > setupDeadline {
+                disconnect()
+                throw NSError(domain: "GeminiLive", code: -2,
+                              userInfo: [NSLocalizedDescriptionKey: "Setup timeout — no setupComplete after 10s"])
+            }
+            try await Task.sleep(nanoseconds: 50_000_000) // 50ms
+        }
+        ready = true
+    }
+
+    func setupMessage(systemPrompt: String) -> [String: Any] {
+        // Both providers share exactly the same action schema.
         let submitWorkflowPlanTool: [String: Any] = [
             "name": "submit_workflow_plan",
             "description": "Submit exactly one CUA action step for anything the user wants done on the computer: open an app, open a URL, click UI, press a shortcut, type text, edit highlighted/selected text, or scroll. Never submit a chained sequence; wait for the next screen/user turn before the next action.",
@@ -290,21 +231,16 @@ final class GeminiLiveClient: @unchecked Sendable {
             ]
         ]
 
-        let setupMessage: [String: Any] = [
+        let tools = [submitWorkflowPlanTool, createNoteTool]
+        let geminiSetup: [String: Any] = [
             "setup": [
-                "model": Self.modelID,
+                "model": "models/\(provider.modelID)",
                 "generationConfig": [
                     "responseModalities": ["AUDIO"],
-                    // Server-side image-processing resolution for
-                    // screenshots we stream in. MEDIUM matches the AI
-                    // Studio reference. On 3.1 Flash Live this field
-                    // lives INSIDE generationConfig (putting it at the
-                    // setup top level is rejected by the newer schema).
-                    "mediaResolution": "MEDIA_RESOLUTION_MEDIUM",
                     "speechConfig": [
                         "voiceConfig": [
                             "prebuiltVoiceConfig": [
-                                "voiceName": voice
+                                "voiceName": "Kore"
                             ]
                         ]
                     ]
@@ -315,38 +251,13 @@ final class GeminiLiveClient: @unchecked Sendable {
                 // Enable server-side transcription of both sides of the conversation.
                 "inputAudioTranscription": [:],
                 "outputAudioTranscription": [:],
-                // Context-window compression — once accumulated tokens
-                // pass `triggerTokens`, Gemini silently summarizes the
-                // oldest turns down to `targetTokens` and keeps the
-                // session alive. Without this, long sessions with many
-                // screenshots (we send one every ~1.5s) hit the context
-                // limit and the server starts dropping responses. Values
-                // match the AI Studio quickstart reference.
-                "contextWindowCompression": [
-                    "triggerTokens": 104857,
-                    "slidingWindow": [
-                        "targetTokens": 52428
-                    ]
-                ],
                 "tools": [
-                    ["functionDeclarations": [submitWorkflowPlanTool, createNoteTool]]
+                    ["functionDeclarations": tools]
                 ]
             ]
         ]
 
-        try await sendJSON(setupMessage)
-
-        // Wait for setupComplete before allowing audio/image input.
-        // The receive loop will flip isSetupComplete and fire the .setupComplete event.
-        let setupDeadline = Date().addingTimeInterval(10)
-        while !isSetupComplete {
-            if Date() > setupDeadline {
-                disconnect()
-                throw NSError(domain: "GeminiLive", code: -2,
-                              userInfo: [NSLocalizedDescriptionKey: "Setup timeout — no setupComplete after 10s"])
-            }
-            try await Task.sleep(nanoseconds: 50_000_000) // 50ms
-        }
+        return provider == .openAI ? OpenAIRealtime.setup(instructions: systemPrompt, tools: tools) : geminiSetup
     }
 
     /// Closes the WebSocket and cleans up state. Marks the disconnect as
@@ -366,7 +277,7 @@ final class GeminiLiveClient: @unchecked Sendable {
         capturedReceiveTask?.cancel()
         capturedKeepAliveTask?.cancel()
         capturedWebSocketTask?.cancel(with: .normalClosure, reason: nil)
-        print("[GeminiLive] WebSocket closed")
+        print("[Voice] WebSocket closed")
     }
 
     // MARK: - Keep-Alive
@@ -399,9 +310,9 @@ final class GeminiLiveClient: @unchecked Sendable {
                 ]
                 do {
                     try await self.sendJSON(pingMessage)
-                    print("[GeminiLive] Sent keep-alive ping")
+                    print("[Voice] Sent keep-alive ping")
                 } catch {
-                    print("[GeminiLive] Keep-alive ping failed: \(error.localizedDescription)")
+                    print("[Voice] Keep-alive ping failed: \(error.localizedDescription)")
                 }
             }
         }
@@ -410,31 +321,37 @@ final class GeminiLiveClient: @unchecked Sendable {
 
     // MARK: - Sending Data
 
-    /// Send a chunk of PCM16 16kHz mono audio from the microphone.
-    /// Callable from any thread — the audio tap calls this on the real-time
-    /// audio thread so we must NOT hop to main. WebSocket .send() is
-    /// thread-safe under the hood.
-    func sendAudioChunk(_ pcm16Data: Data) {
+    func sendAudioChunk(_ pcm16Data: Data) async throws {
         guard isSetupComplete else { return }
-        let base64Audio = pcm16Data.base64EncodedString()
-        let message: [String: Any] = [
-            "realtimeInput": [
-                "audio": [
-                    "data": base64Audio,
-                    "mimeType": "audio/pcm;rate=16000"
-                ]
-            ]
-        ]
-        Task {
-            try? await self.sendJSON(message)
+        let encoded = pcm16Data.base64EncodedString()
+        if provider == .openAI {
+            try await sendJSON(["type": "input_audio_buffer.append", "audio": encoded])
+        } else {
+            try await sendJSON(["realtimeInput": ["audio": ["data": encoded, "mimeType": "audio/pcm;rate=16000"]]])
+        }
+    }
+
+    func sendUtterance(_ transcript: String) async throws {
+        guard isSetupComplete else { throw VoiceFailure("The voice session disconnected.") }
+        if provider == .openAI {
+            try await sendJSON(OpenAIRealtime.userMessage(content: ["type": "input_text", "text": transcript]))
+            try Task.checkCancellation()
+            try await sendJSON(["type": "response.create"])
+        } else {
+            try await sendJSON(["realtimeInput": ["text": transcript]])
         }
     }
 
     /// Send a screenshot (JPEG data) so Gemini can see the user's screen.
     /// Per docs: max 1 frame per second, will be resized server-side.
-    func sendScreenshot(_ jpegData: Data) {
+    func sendScreenshot(_ jpegData: Data) async {
         guard isSetupComplete else { return }
         let base64Image = jpegData.base64EncodedString()
+        if provider == .openAI {
+            let item = OpenAIRealtime.userMessage(content: ["type": "input_image", "image_url": "data:image/jpeg;base64,\(base64Image)"])
+            try? await sendJSON(item)
+            return
+        }
         let message: [String: Any] = [
             "realtimeInput": [
                 "video": [
@@ -443,14 +360,17 @@ final class GeminiLiveClient: @unchecked Sendable {
                 ]
             ]
         ]
-        Task {
-            try? await self.sendJSON(message)
-        }
+        try? await sendJSON(message)
     }
 
     /// Send a text message — useful for seeding context or asking without speaking.
     func sendText(_ text: String) {
         guard isSetupComplete else { return }
+        if provider == .openAI {
+            let context = OpenAIRealtime.userMessage(content: ["type": "input_text", "text": text])
+            Task { try? await self.sendJSON(context) }
+            return
+        }
         let message: [String: Any] = [
             "realtimeInput": [
                 "text": text
@@ -492,6 +412,15 @@ final class GeminiLiveClient: @unchecked Sendable {
         scheduling: ToolResponseScheduling? = nil
     ) {
         guard isSetupComplete else { return }
+        if provider == .openAI {
+            Task {
+                do {
+                    try await sendJSON(OpenAIRealtime.toolResult(callID: id, response: response))
+                    try await sendJSON(["type": "response.create"])
+                } catch { dispatchEvent(.error(error)) }
+            }
+            return
+        }
         var functionResponse: [String: Any] = [
             "id": id,
             "name": name,
@@ -506,7 +435,8 @@ final class GeminiLiveClient: @unchecked Sendable {
             ]
         ]
         Task {
-            try? await self.sendJSON(message)
+            do { try await self.sendJSON(message) }
+            catch { dispatchEvent(.error(error)) }
         }
     }
 
@@ -514,7 +444,7 @@ final class GeminiLiveClient: @unchecked Sendable {
 
     private func sendJSON(_ message: [String: Any]) async throws {
         let task = stateLock.withLock { webSocketTask }
-        guard let task else { return }
+        guard let task else { throw VoiceFailure("Voice disconnected.") }
         let data = try JSONSerialization.data(withJSONObject: message)
         guard let jsonString = String(data: data, encoding: .utf8) else {
             throw NSError(domain: "GeminiLive", code: -3,
@@ -531,6 +461,7 @@ final class GeminiLiveClient: @unchecked Sendable {
                 guard let task else { break }
                 do {
                     let message = try await task.receive()
+                    guard !Task.isCancelled else { return }
                     await self.handleIncomingMessage(message)
                 } catch {
                     if !Task.isCancelled {
@@ -541,9 +472,9 @@ final class GeminiLiveClient: @unchecked Sendable {
                         // give the session a chance to reconnect.
                         let wasIntentional = self.stateLock.withLock { self._wasIntentionallyDisconnected }
                         if wasIntentional {
-                            print("[GeminiLive] Receive loop ended after intentional disconnect")
+                            print("[Voice] Receive loop ended after intentional disconnect")
                         } else {
-                            print("[GeminiLive] Unexpected disconnect: \(error.localizedDescription)")
+                            print("[Voice] Unexpected disconnect: \(error.localizedDescription)")
                             self.dispatchEvent(.unexpectedDisconnect(error))
                             self.disconnect()
                         }
@@ -555,7 +486,7 @@ final class GeminiLiveClient: @unchecked Sendable {
         stateLock.withLock { receiveLoopTask = loopTask }
     }
 
-    private func dispatchEvent(_ event: GeminiLiveEvent) {
+    private func dispatchEvent(_ event: LiveVoiceEvent) {
         // Callers expect onEvent to fire on main — Gemini events often
         // drive SwiftUI state updates (isModelSpeaking, waveform, etc.).
         DispatchQueue.main.async { [weak self] in
@@ -577,14 +508,28 @@ final class GeminiLiveClient: @unchecked Sendable {
         }
 
         guard let json = try? JSONSerialization.jsonObject(with: rawData) as? [String: Any] else {
-            print("[GeminiLive] Failed to parse message as JSON")
+            print("[Voice] Failed to parse message as JSON")
+            return
+        }
+
+        if provider == .openAI {
+            for event in OpenAIRealtime.events(for: json) {
+                if case .setupComplete = event { stateLock.withLock { _isSetupComplete = true } }
+                if case .error = event, !isSetupComplete { disconnect() }
+                dispatchEvent(event)
+            }
+            return
+        }
+        if json["error"] != nil {
+            if !isSetupComplete { disconnect() }
+            dispatchEvent(.error(VoiceFailure("Gemini rejected the request. Check your key and model access.")))
             return
         }
 
         // 1. Setup complete — we're ready to send input
         if json["setupComplete"] != nil {
             stateLock.withLock { _isSetupComplete = true }
-            print("[GeminiLive] Setup complete")
+            print("[Voice] Setup complete")
             startKeepAlivePingLoop()
             dispatchEvent(.setupComplete)
             return
@@ -605,7 +550,6 @@ final class GeminiLiveClient: @unchecked Sendable {
                 let id = (call["id"] as? String) ?? ""
                 let name = (call["name"] as? String) ?? ""
                 let args = (call["args"] as? [String: Any]) ?? [:]
-                print("[GeminiLive] toolCall \(name)(\(args)) id=\(id)")
                 dispatchEvent(.toolCall(id: id, name: name, args: args))
             }
             return
@@ -613,7 +557,7 @@ final class GeminiLiveClient: @unchecked Sendable {
 
         // 4. goAway — server will disconnect soon, we should reconnect proactively
         if let goAway = json["goAway"] as? [String: Any] {
-            print("[GeminiLive] Server signaled goAway: \(goAway)")
+            print("[Voice] Server signaled goAway: \(goAway)")
             return
         }
 
@@ -626,7 +570,7 @@ final class GeminiLiveClient: @unchecked Sendable {
         }
 
         // Unknown message shape — log and move on
-        print("[GeminiLive] Unhandled message: \(json.keys)")
+        print("[Voice] Unhandled message: \(json.keys)")
     }
 
     private func handleServerContent(_ serverContent: [String: Any]) {
@@ -651,7 +595,6 @@ final class GeminiLiveClient: @unchecked Sendable {
                     let id = (functionCall["id"] as? String) ?? ""
                     let name = (functionCall["name"] as? String) ?? ""
                     let args = (functionCall["args"] as? [String: Any]) ?? [:]
-                    print("[GeminiLive] inline functionCall \(name)(\(args)) id=\(id)")
                     dispatchEvent(.toolCall(id: id, name: name, args: args))
                 }
             }

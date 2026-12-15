@@ -12,6 +12,5 @@ releases/
 *.xcarchive/
 *.dmg
 
-# Local profiling and JEV experiments
+# Local profiling
 *.profraw
-harnesses/jev-loop/*.jsonl

@@ -3,14 +3,14 @@
 //  TipTour
 //
 //  Converts AVAudioPCMBuffers (whatever the mic produces) into PCM16 mono
-//  Data at a target sample rate. Used by GeminiLiveSession to feed the
-//  Gemini Live WebSocket, which expects 16kHz mono PCM16.
+//  Data at a target sample rate. Used by LiveVoiceSession to feed the
+//  voice provider at 16 or 24 kHz.
 //
 
 import AVFoundation
 import Foundation
 
-final class BuddyPCM16AudioConverter {
+nonisolated final class BuddyPCM16AudioConverter {
     private let targetAudioFormat: AVAudioFormat
     private var monoFloatInputFormat: AVAudioFormat?
     private var audioConverter: AVAudioConverter?
@@ -56,18 +56,28 @@ final class BuddyPCM16AudioConverter {
             return nil
         }
 
-        var hasProvidedSourceBuffer = false
+        // Core Audio may ask for less than an entire tap buffer. Keep the remainder
+        // for the next pull or the end of every large microphone buffer is lost.
+        var nextFrame: AVAudioFrameCount = 0
         var conversionError: NSError?
-
-        let conversionStatus = audioConverter.convert(to: outputBuffer, error: &conversionError) { _, outStatus in
-            if hasProvidedSourceBuffer {
+        let conversionStatus = audioConverter.convert(to: outputBuffer, error: &conversionError) { requestedFrames, outStatus in
+            let remainingFrames = monoFloatBuffer.frameLength - nextFrame
+            guard remainingFrames > 0, requestedFrames > 0 else {
                 outStatus.pointee = .noDataNow
                 return nil
             }
-
-            hasProvidedSourceBuffer = true
+            let frameCount = min(remainingFrames, requestedFrames)
+            defer { nextFrame += frameCount }
             outStatus.pointee = .haveData
-            return monoFloatBuffer
+            if frameCount == monoFloatBuffer.frameLength { return monoFloatBuffer }
+            guard let portion = AVAudioPCMBuffer(pcmFormat: monoFloatBuffer.format, frameCapacity: frameCount),
+                  let destination = portion.floatChannelData?[0], let source = monoFloatBuffer.floatChannelData?[0] else {
+                outStatus.pointee = .noDataNow
+                return nil
+            }
+            portion.frameLength = frameCount
+            destination.update(from: source.advanced(by: Int(nextFrame)), count: Int(frameCount))
+            return portion
         }
 
         guard conversionStatus != .error else {

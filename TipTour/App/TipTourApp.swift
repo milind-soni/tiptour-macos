@@ -45,17 +45,12 @@ final class CompanionAppDelegate: NSObject, NSApplicationDelegate {
 
         menuBarPanelManager = MenuBarPanelManager(companionManager: companionManager)
         companionManager.start()
-        let harnessServer = TipTourHarnessServer(
-            tipTourEngine: companionManager.tipTourEngine,
-            activityReporter: { [weak self] activityText in
-                self?.companionManager.reportHarnessActivity(activityText)
-            }
-        )
+        let harnessServer = TipTourHarnessServer(tipTourEngine: companionManager.tipTourEngine)
         harnessServer.start()
         self.harnessServer = harnessServer
         // Auto-open the panel if the user still needs to do something:
         // either they haven't onboarded yet, or permissions were revoked.
-        if !companionManager.hasCompletedOnboarding || !companionManager.hasSelectedModeKey || !companionManager.hasSelectedModePermissions {
+        if !companionManager.hasCompletedOnboarding || !companionManager.hasVoiceKey || !companionManager.allPermissionsGranted {
             menuBarPanelManager?.showPanelOnLaunch()
         }
         registerAsLoginItemIfNeeded()

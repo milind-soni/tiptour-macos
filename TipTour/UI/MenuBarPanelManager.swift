@@ -9,6 +9,7 @@
 import AppKit
 
 extension Notification.Name {
+    static let tipTourShowSetup = Notification.Name("tipTourShowSetup")
     static let tipTourDismissPanel = Notification.Name("tipTourDismissPanel")
     static let tipTourOpenSettings = Notification.Name("tipTourOpenSettings")
     static let tipTourOpenLogs = Notification.Name("tipTourOpenLogs")
@@ -22,13 +23,14 @@ final class MenuBarPanelManager: NSObject {
     private var panel: FloatingCompanionPanel<CompanionPanelView>?
     private var settingsWindowManager: TipTourSettingsWindowManager?
     private var logsWindowManager: TipTourLogsWindowManager?
+    private var setupObserver: NSObjectProtocol?
     private var dismissPanelObserver: NSObjectProtocol?
     private var openSettingsObserver: NSObjectProtocol?
     private var openLogsObserver: NSObjectProtocol?
     private var pinStateChangedObserver: NSObjectProtocol?
 
     private let companionManager: CompanionManager
-    private let panelWidth: CGFloat = 320
+    private let panelWidth: CGFloat = 342
     private let panelHeight: CGFloat = 380
 
     init(companionManager: CompanionManager) {
@@ -41,6 +43,7 @@ final class MenuBarPanelManager: NSObject {
     }
 
     deinit {
+        if let setupObserver { NotificationCenter.default.removeObserver(setupObserver) }
         if let observer = dismissPanelObserver {
             NotificationCenter.default.removeObserver(observer)
         }
@@ -64,6 +67,8 @@ final class MenuBarPanelManager: NSObject {
 
         button.image = makeMenuBarIcon()
         button.image?.isTemplate = true
+        button.toolTip = "TipTour"
+        button.setAccessibilityLabel("TipTour")
         button.action = #selector(statusItemClicked)
         button.target = self
     }
@@ -168,6 +173,12 @@ final class MenuBarPanelManager: NSObject {
     }
 
     private func installPanelObservers() {
+        setupObserver = NotificationCenter.default.addObserver(
+            forName: .tipTourShowSetup, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.showPanel() }
+        }
+
         dismissPanelObserver = NotificationCenter.default.addObserver(
             forName: .tipTourDismissPanel,
             object: nil,
@@ -182,9 +193,10 @@ final class MenuBarPanelManager: NSObject {
             forName: .tipTourOpenSettings,
             object: nil,
             queue: .main
-        ) { [weak self] _ in
+        ) { [weak self] notification in
+            let section = notification.object as? SettingsSection ?? .models
             Task { @MainActor in
-                self?.settingsWindowManager?.show()
+                self?.settingsWindowManager?.show(section: section)
             }
         }
 

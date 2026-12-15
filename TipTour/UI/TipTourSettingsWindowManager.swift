@@ -13,21 +13,23 @@ final class TipTourSettingsWindowManager {
         self.companionManager = companionManager
     }
 
-    func show() {
+    private let navigation = SettingsNavigation()
+
+    func show(section: SettingsSection) {
+        navigation.section = section
         guard let companionManager else { return }
 
         if window == nil {
             createWindow(companionManager: companionManager)
         }
 
-        window?.center()
         window?.makeKeyAndOrderFront(nil)
         window?.orderFrontRegardless()
         NSApp.activate(ignoringOtherApps: true)
     }
 
     private func createWindow(companionManager: CompanionManager) {
-        let settingsView = TipTourSettingsView(companionManager: companionManager)
+        let settingsView = TipTourSettingsView(companionManager: companionManager, navigation: navigation)
         let hostingView = NSHostingView(rootView: settingsView)
         hostingView.frame = NSRect(origin: .zero, size: initialWindowSize)
         hostingView.wantsLayer = true
@@ -49,6 +51,7 @@ final class TipTourSettingsWindowManager {
         settingsWindow.hasShadow = true
         settingsWindow.minSize = minimumWindowSize
         settingsWindow.contentMinSize = minimumWindowSize
+        settingsWindow.center()
         settingsWindow.setFrameAutosaveName("TipTourSettingsWindow")
         settingsWindow.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         settingsWindow.contentView = hostingView

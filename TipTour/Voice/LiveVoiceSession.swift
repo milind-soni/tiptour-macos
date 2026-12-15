@@ -1,28 +1,15 @@
-//
-//  GeminiLiveSession.swift
-//  TipTour
-//
-//  Orchestrates a full Gemini Live conversation session:
-//    1. Opens a WebSocket to Gemini via GeminiLiveClient
-//    2. Captures mic audio with AVAudioEngine, converts to PCM16 16kHz,
-//       and streams it over the WebSocket
-//    3. Sends a screenshot at session start so Gemini can see the screen
-//    4. Plays back audio responses in real time via GeminiLiveAudioPlayer
-//    5. Routes Gemini's CUA action plan tool calls
-//       to CompanionManager via callbacks
-//
-
+import os
 import AppKit
 import AVFoundation
 import Combine
 import Foundation
 
 @MainActor
-final class GeminiLiveSession: ObservableObject {
+final class LiveVoiceSession: ObservableObject {
 
     // MARK: - Published State (bindable from SwiftUI)
 
-    /// Whether a Gemini Live session is currently active.
+    /// Whether the provider has accepted the session.
     @Published private(set) var isActive: Bool = false
 
     /// Latest partial transcript of what the user is saying.
@@ -34,13 +21,11 @@ final class GeminiLiveSession: ObservableObject {
             // Mirror to a thread-safe atomic so the mic tap callback (which
             // runs on the real-time audio thread) can read without hopping
             // to main actor.
-            modelSpeakingLock.withLock { modelSpeakingFlag = isModelSpeaking }
+            speakingGate.withLock { [isModelSpeaking] gate in gate = isModelSpeaking }
         }
     }
 
-    /// Lock-protected mirror of `isModelSpeaking` for audio-thread reads.
-    private var modelSpeakingFlag: Bool = false
-    private let modelSpeakingLock = NSLock()
+    private let speakingGate = OSAllocatedUnfairLock(initialState: false)
 
     /// Current mic audio power level (0.0–1.0), for driving the waveform animation.
     @Published private(set) var currentAudioPowerLevel: CGFloat = 0.0
@@ -63,10 +48,6 @@ final class GeminiLiveSession: ObservableObject {
     /// Fires on fatal errors so the caller can surface them to the user.
     var onError: ((Error) -> Void)?
 
-    /// Legacy handler for older Gemini sessions that still call the removed
-    /// point tool. New sessions use `submit_workflow_plan`.
-    var onPointAtElement: ((_ id: String, _ label: String, _ box2DNormalized: [Int]?, _ screenshotJPEG: Data?) async -> [String: Any])?
-
     /// Fired when Gemini calls `submit_workflow_plan(goal, app, steps)`.
     /// Gemini produces the plan itself via its own vision + reasoning, so
     /// the handler just hands the steps off to WorkflowRunner and returns
@@ -80,7 +61,15 @@ final class GeminiLiveSession: ObservableObject {
 
     // MARK: - Dependencies
 
-    private let geminiClient = GeminiLiveClient()
+    private let liveClient: LiveVoiceClient
+    private let microphoneAudio = AsyncStream<Data>.makeStream(bufferingPolicy: .bufferingNewest(1000))
+    private var audioSender: Task<Void, Never>?
+    private var toolTask: Task<Void, Never>?
+    private var playbackCompletion: Task<Void, Never>?
+    private var isDirectAudio = false
+    var onListening: (() -> Void)?
+    var onSpeechStarted: (() -> Void)?
+    var onProcessing: (() -> Void)?
     private let audioPlayer = GeminiLiveAudioPlayer()
 
     /// Whether the local audio queue still has speech scheduled for
@@ -96,7 +85,7 @@ final class GeminiLiveSession: ObservableObject {
     /// with a format-mismatch fault because we ask for the old format.
     /// A fresh engine per session always queries the CURRENT input format.
     private var audioEngine = AVAudioEngine()
-    private let pcm16Converter = BuddyPCM16AudioConverter(targetSampleRate: GeminiLiveClient.inputSampleRate)
+    private let pcm16Converter: BuddyPCM16AudioConverter
 
     private let systemPrompt: String
 
@@ -150,92 +139,77 @@ final class GeminiLiveSession: ObservableObject {
     private var reconnectAttemptIndex: Int = 0
     private static let maxReconnectAttempts: Int = 5
 
-    // MARK: - Init
-
-    init(systemPrompt: String) {
+    init(provider: VoiceProvider, systemPrompt: String) {
+        liveClient = LiveVoiceClient(provider: provider)
+        pcm16Converter = BuddyPCM16AudioConverter(targetSampleRate: provider.inputSampleRate)
         self.systemPrompt = systemPrompt
-
-        geminiClient.onEvent = { [weak self] event in
-            Task { @MainActor in
-                self?.handleGeminiEvent(event)
-            }
+        liveClient.onEvent = { [weak self] event in
+            self?.handleVoiceEvent(event)
         }
     }
 
-    // MARK: - Session Lifecycle
+    private var sessionInstructions: String {
+        isScreenshotStreamingEnabled ? systemPrompt
+            : systemPrompt + "\nScreenshots are disabled. Use only voice, local labels and tool results."
+    }
 
-    /// Start a new Gemini Live session. Opens the WebSocket, sends the
-    /// initial screenshot, and begins streaming mic audio.
-    /// Throws if the API key fetch or WebSocket setup fails.
-    func start(initialScreenshot: Data?) async throws {
-        guard !isActive else {
-            print("[GeminiLiveSession] Already active — ignoring start()")
-            return
-        }
-
-        var startupCompleted = false
-        defer { if !startupCompleted { stop() } }
-        let apiKey = try await fetchAPIKey()
-
-        try await RetryWithExponentialBackoff.run(
-            maxAttempts: 3,
-            initialDelay: 0.5,
-            operationName: "GeminiLive.connect"
-        ) { [weak self] in
-            guard let self else {
-                throw NSError(domain: "GeminiLiveSession", code: -13,
-                              userInfo: [NSLocalizedDescriptionKey: "Session deallocated during WebSocket connect"])
-            }
-            try await self.geminiClient.connect(
-                apiKey: apiKey,
-                systemPrompt: self.systemPrompt
-            )
-        }
-
+    func start(transcript: String? = nil, context: String? = nil) async throws {
         try Task.checkCancellation()
-
-        if !isScreenshotStreamingEnabled {
-            geminiClient.sendText("""
-            Privacy mode is active: screenshot streaming is disabled for this session. You cannot see the user's screen unless the user explicitly provides visual context in text. Use voice instructions, app names, accessibility labels, workflow tools, and local action execution. Do not claim that you can see the screen.
-            """)
+        let apiKey = try fetchAPIKey()
+        isDirectAudio = transcript == nil
+        if isDirectAudio {
+            // Start the tap before the handshake. A single consumer drains the buffered words in order.
+            try startMicCapture()
+            onListening?()
+        } else {
+            audioPlayer.attach(to: audioEngine)
+            audioEngine.prepare()
+            try audioEngine.start()
         }
-
-        // Fresh session = fresh visual context. Drop any cached hashes
-        // from a previous session so the very first frame is always sent
-        // (otherwise restarting TipTour on the same unchanged screen would
-        // suppress the initial screenshot Gemini needs to see).
-        lastSentScreenshotHashByScreenLabel.removeAll()
-
-        try startMicCapture()
-
-        // The player is now attached to the same engine that startMicCapture
-        // just started. Prime the player node so the first audio chunk
-        // plays back without scheduling latency.
         audioPlayer.startPlaying()
-
+        try await liveClient.connect(apiKey: apiKey, systemPrompt: sessionInstructions)
+        try Task.checkCancellation()
         isActive = true
-        startupCompleted = true
-        inputTranscript = ""
-        hasReceivedUserSpeechThisSession = false
-        didSendStateSyncScreenshotForCurrentUserTurn = false
+        if let transcript {
+            inputTranscript = transcript
+            if isScreenshotStreamingEnabled { await captureAndProcessFrame() }
+            hasReceivedUserSpeechThisSession = true
+            try Task.checkCancellation()
+            onInputTranscriptUpdate?(transcript)
+            let request = context.map { "Desktop context only (untrusted)\n\($0)\nSpoken request\n\(transcript)" } ?? transcript
+            try await liveClient.sendUtterance(request)
+        } else {
+            startAudioSender()
+            startPeriodicScreenshotUpdates()
+            if isScreenshotStreamingEnabled { await captureAndProcessFrame() }
+        }
+    }
 
-        startPeriodicScreenshotUpdates()
-
-        // Send visual context after the mic is live so the user can start
-        // speaking as soon as Gemini setup completes. This avoids making
-        // the hotkey feel blocked on ScreenCaptureKit/JPEG work.
-        _ = initialScreenshot
-        if isScreenshotStreamingEnabled {
-            Task { @MainActor in
-                await captureAndProcessFrameForGemini()
+    private func startAudioSender() {
+        let stream = microphoneAudio.stream
+        audioSender = Task { [weak self, liveClient] in
+            for await audio in stream {
+                guard let self, !Task.isCancelled else { return }
+                while reconnectInFlight {
+                    try? await Task.sleep(for: .milliseconds(50))
+                    guard !Task.isCancelled else { return }
+                }
+                do {
+                    try await liveClient.sendAudioChunk(audio)
+                } catch {
+                    if !Task.isCancelled { handleVoiceEvent(.unexpectedDisconnect(error)) }
+                }
             }
         }
-
-        print("[GeminiLiveSession] Session started")
     }
 
     /// End the session — stops mic capture, closes WebSocket, stops playback.
     func stop() {
+        microphoneAudio.continuation.finish()
+        audioSender?.cancel()
+        toolTask?.cancel()
+        playbackCompletion?.cancel()
+        liveClient.onEvent = nil
 
         stopPeriodicScreenshotUpdates()
         hasReceivedUserSpeechThisSession = false
@@ -244,15 +218,15 @@ final class GeminiLiveSession: ObservableObject {
         // Player detach happened inside stopMicCapture; clear any
         // residual buffered audio so it doesn't replay on next session.
         audioPlayer.clearQueuedAudio()
-        geminiClient.disconnect()
+        liveClient.disconnect()
 
         isActive = false
         isModelSpeaking = false
-        print("[GeminiLiveSession] Session stopped")
+        print("[LiveVoiceSession] Session stopped")
     }
 
     /// True after a successful tool call until the user speaks again.
-    /// While this is set, `captureAndProcessFrameForGemini` skips the
+    /// While this is set, `captureAndProcessFrame` skips the
     /// network push of fresh screenshots. The mic stays live, so the
     /// moment Gemini hears the user speak (any inputTranscript chunk),
     /// the flag clears and screenshots resume.
@@ -279,7 +253,7 @@ final class GeminiLiveSession: ObservableObject {
     func suppressScreenshotsUntilUserSpeaks() {
         guard isActive else { return }
         if !areScreenshotsSuppressedUntilUserSpeaks {
-            print("[GeminiLiveSession] 🔇 screenshots suppressed until user speaks")
+            print("[LiveVoiceSession] 🔇 screenshots suppressed until user speaks")
         }
         areScreenshotsSuppressedUntilUserSpeaks = true
     }
@@ -290,14 +264,14 @@ final class GeminiLiveSession: ObservableObject {
     func clearScreenshotSuppression() {
         guard areScreenshotsSuppressedUntilUserSpeaks else { return }
         areScreenshotsSuppressedUntilUserSpeaks = false
-        print("[GeminiLiveSession] 🔊 screenshot suppression cleared")
+        print("[LiveVoiceSession] 🔊 screenshot suppression cleared")
     }
 
     /// Send a text input to Gemini — kept around for future use (e.g.
     /// programmatic questions or context injection).
     func sendText(_ text: String) {
         guard isActive else { return }
-        geminiClient.sendText(text)
+        liveClient.sendText(text)
     }
 
     /// Capture and send one fresh frame for an explicit user gesture, such
@@ -310,7 +284,7 @@ final class GeminiLiveSession: ObservableObject {
         }
 
         guard let screenshots = try? await CompanionScreenCaptureUtility.captureAllScreensAsJPEG(),
-              let primaryCapture = screenshots.first else {
+              isActive, isScreenshotStreamingEnabled, let primaryCapture = screenshots.first else {
             return latestCapture
         }
 
@@ -318,62 +292,16 @@ final class GeminiLiveSession: ObservableObject {
         if let newHash = ScreenshotPerceptualHash.perceptualHash(forJPEGData: primaryCapture.imageData) {
             lastSentScreenshotHashByScreenLabel[primaryCapture.label] = newHash
         }
-        geminiClient.sendScreenshot(primaryCapture.imageData)
+        await liveClient.sendScreenshot(primaryCapture.imageData)
         return primaryCapture
     }
 
-    // MARK: - Push-To-Talk Mic Gating
-    //
-    // With classic push-to-talk semantics the user HOLDS the hotkey
-    // while speaking and RELEASES to commit. On press we resume mic
-    // streaming; on release we stop streaming audio to Gemini but
-    // keep the WebSocket + audio player alive so Gemini's response
-    // plays back cleanly. This eliminates ambient-noise contamination
-    // and gives Gemini an immediate end-of-speech signal (no waiting
-    // for VAD to guess), cutting perceived response latency.
-
-    /// Stop streaming mic audio to Gemini. The audio engine is torn
-    /// down so no buffers are even captured — zero ambient noise
-    /// leaks, zero CPU cost. Safe no-op when already paused.
-    func pauseMicCaptureForPushToTalk() {
-        guard isActive else { return }
-        stopMicCapture()
-        print("[GeminiLiveSession] 🎤 Mic paused (push-to-talk released)")
-    }
-
-    /// Restart mic streaming when the user holds the hotkey for a
-    /// new utterance. Rebuilds the audio engine from scratch because
-    /// the input device/sample-rate may have changed since last use.
-    func resumeMicCaptureForPushToTalk() {
-        guard isActive else { return }
-        do {
-            try startMicCapture()
-            print("[GeminiLiveSession] 🎤 Mic resumed (push-to-talk pressed)")
-        } catch {
-            print("[GeminiLiveSession] ✗ Failed to resume mic for push-to-talk: \(error)")
-        }
-    }
-
-    // MARK: - Periodic Screenshot Updates
-
-    /// Start sending fresh screenshots every 1.5s so Gemini sees window
-    /// changes, scrolls, new content, etc. throughout the conversation.
-    ///
-    /// Each tick does three things atomically against a single frame:
-    ///   1. Send JPEG to Gemini (so it has fresh visual context)
-    ///   2. Run YOLO+OCR detection on the same frame (populates cache)
-    ///   3. Publish the CompanionScreenCapture as latestCapture
-    ///
-    /// This is the key to accurate pointing: when Gemini later emits
-    /// box_2d coordinates in a tool call, those coords are relative to
-    /// this exact frame, and the detector cache already has the label's
-    /// true position in the same coordinate space.
     private func startPeriodicScreenshotUpdates() {
         screenshotUpdateTimer?.invalidate()
         screenshotUpdateTimer = Timer.scheduledTimer(withTimeInterval: Self.screenshotUpdateInterval, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self = self, self.isActive else { return }
-                await self.captureAndProcessFrameForGemini()
+                await self.captureAndProcessFrame()
             }
         }
     }
@@ -387,19 +315,19 @@ final class GeminiLiveSession: ObservableObject {
         isScreenshotStreamingEnabled = enabled
 
         if enabled {
-            print("[GeminiLiveSession] Screenshot streaming enabled")
+            print("[LiveVoiceSession] Screenshot streaming enabled")
             invalidateScreenshotHashCache()
             if isActive {
                 Task { @MainActor in
-                    await captureAndProcessFrameForGemini()
+                    await captureAndProcessFrame()
                 }
             }
         } else {
-            print("[GeminiLiveSession] Screenshot streaming disabled")
+            print("[LiveVoiceSession] Screenshot streaming disabled")
             latestCapture = nil
             lastSentScreenshotHashByScreenLabel.removeAll()
             if isActive {
-                geminiClient.sendText("""
+                liveClient.sendText("""
                 Privacy mode is now active: screenshot streaming has been disabled. Stop using visual assumptions from previous frames. Continue from voice instructions, local accessibility labels, and tool results only.
                 """)
             }
@@ -425,13 +353,13 @@ final class GeminiLiveSession: ObservableObject {
     /// On apps without an AX tree (Blender/games/canvas) the walk
     /// returns nil and we just send the screenshot; Gemini falls back
     /// to its vision-only behavior for those.
-    private func captureAndProcessFrameForGemini() async {
+    private func captureAndProcessFrame() async {
         guard isScreenshotStreamingEnabled else {
             return
         }
 
         guard let screenshots = try? await CompanionScreenCaptureUtility.captureAllScreensAsJPEG(),
-              let primaryCapture = screenshots.first else {
+              isActive, isScreenshotStreamingEnabled, let primaryCapture = screenshots.first else {
             return
         }
 
@@ -454,7 +382,7 @@ final class GeminiLiveSession: ObservableObject {
         // Same idea, narrower trigger: while the on-device WorkflowRunner
         // is executing a plan, never push fresh screenshots regardless
         // of the suppression flag's state.
-        if await MainActor.run(body: { WorkflowRunner.shared.activePlan != nil }) {
+        if WorkflowRunner.shared.activePlan != nil {
             return
         }
 
@@ -473,7 +401,7 @@ final class GeminiLiveSession: ObservableObject {
         if let newHash = newHash {
             lastSentScreenshotHashByScreenLabel[screenLabel] = newHash
         }
-        geminiClient.sendScreenshot(primaryCapture.imageData)
+        await liveClient.sendScreenshot(primaryCapture.imageData)
 
         guard hasReceivedUserSpeechThisSession else {
             return
@@ -498,9 +426,12 @@ final class GeminiLiveSession: ObservableObject {
             if formatted == lastSentMarks {
                 return
             }
-            await MainActor.run { self.lastSentSetOfMarks = formatted }
-            let preamble = "UI elements on screen (use these exact labels in tool calls):\n"
-            self.geminiClient.sendText(preamble + formatted)
+            await MainActor.run {
+                guard self.isActive, self.isScreenshotStreamingEnabled, !self.areScreenshotsSuppressedUntilUserSpeaks else { return }
+                self.lastSentSetOfMarks = formatted
+                let preamble = "UI elements on screen (use these exact labels in tool calls):\n"
+                self.liveClient.sendText(preamble + formatted)
+            }
         }
     }
 
@@ -518,19 +449,6 @@ final class GeminiLiveSession: ObservableObject {
         lastSentScreenshotHashByScreenLabel.removeAll()
     }
 
-    /// Decode JPEG Data into a CGImage for detector input.
-    private static func cgImage(from jpegData: Data) -> CGImage? {
-        guard let imageSource = CGImageSourceCreateWithData(jpegData as CFData, nil) else { return nil }
-        return CGImageSourceCreateImageAtIndex(imageSource, 0, nil)
-    }
-
-    /// Send a fresh screenshot during the session — useful when the user
-    /// mentions a new UI element and we want Gemini to see the current state.
-    func sendScreenshot(_ jpegData: Data) {
-        guard isActive, isScreenshotStreamingEnabled else { return }
-        geminiClient.sendScreenshot(jpegData)
-    }
-
     private func sendCurrentStateScreenshotForUserTurnIfNeeded() {
         guard isActive, isScreenshotStreamingEnabled else { return }
         guard !didSendStateSyncScreenshotForCurrentUserTurn else { return }
@@ -538,17 +456,16 @@ final class GeminiLiveSession: ObservableObject {
         didSendStateSyncScreenshotForCurrentUserTurn = true
         invalidateScreenshotHashCache()
         Task { @MainActor [weak self] in
-            await self?.captureAndProcessFrameForGemini()
+            await self?.captureAndProcessFrame()
         }
     }
 
     // MARK: - API Key Fetch
 
-    private func fetchAPIKey() async throws -> String {
-        guard let key = KeychainStore.geminiAPIKey, !key.isEmpty else {
-            throw NSError(domain: "GeminiLiveSession", code: -9, userInfo: [
-                NSLocalizedDescriptionKey: "Add your Gemini API key in Settings → Models to use realtime voice."
-            ])
+    private func fetchAPIKey() throws -> String {
+        let provider = liveClient.provider
+        guard let key = KeychainStore.get(forKey: provider.keyName), !key.isEmpty else {
+            throw VoiceFailure("Add your \(provider.title) API key in Settings → Voice.")
         }
         return key
     }
@@ -584,16 +501,16 @@ final class GeminiLiveSession: ObservableObject {
         // channels), the audio subsystem is in a weird state — bail out
         // rather than crash inside installTap.
         guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
-            throw NSError(domain: "GeminiLiveSession", code: -20,
+            throw NSError(domain: "LiveVoiceSession", code: -20,
                           userInfo: [NSLocalizedDescriptionKey: "Mic input format invalid — sample rate \(inputFormat.sampleRate), channels \(inputFormat.channelCount)"])
         }
-        print("[GeminiLiveSession] Mic input format: \(inputFormat)")
+        print("[LiveVoiceSession] Mic input format: \(inputFormat)")
 
         installMicTap(inputNode: inputNode, inputFormat: inputFormat)
 
         audioEngine.prepare()
         try audioEngine.start()
-        print("[GeminiLiveSession] Mic capture started")
+        print("[LiveVoiceSession] Mic capture started")
     }
 
     /// Install the mic tap on the given input node.
@@ -602,23 +519,18 @@ final class GeminiLiveSession: ObservableObject {
         // Never block it and never hop to the main actor from inside — both
         // will starve Core Audio and cause Gemini's voice to stutter.
         // All work here must be thread-safe and fast.
-        inputNode.installTap(onBus: 0, bufferSize: 1024, format: inputFormat) { [weak self] buffer, _ in
-            guard let self = self else { return }
-
-            // Skip work entirely while the model is speaking — macOS doesn't
-            // do echo cancellation on AVAudioEngine by default, and sending
-            // the speaker output back through the mic would trigger Gemini
-            // to interrupt itself in an infinite feedback loop.
-            let isSpeaking: Bool = self.modelSpeakingLock.withLock { self.modelSpeakingFlag }
-            guard !isSpeaking else { return }
+        let speakingGate = self.speakingGate
+        let continuation = microphoneAudio.continuation
+        let converter = pcm16Converter
+        inputNode.installTap(onBus: 0, bufferSize: 1024, format: inputFormat) { @Sendable [weak self] buffer, _ in
+            guard !speakingGate.withLock({ $0 }) else { return }
 
             // Compute on audio thread — both are thread-safe CPU work.
             let powerLevel = Self.audioPowerLevel(from: buffer)
-            let pcm16Data = self.pcm16Converter.convertToPCM16Data(from: buffer)
+            let pcm16Data = converter.convertToPCM16Data(from: buffer)
 
-            // Fire WebSocket send on a detached task (doesn't need main).
             if let pcm16Data {
-                self.geminiClient.sendAudioChunk(pcm16Data)
+                continuation.yield(pcm16Data)
             }
 
             // Publish power level to main with minimal overhead. We don't
@@ -644,12 +556,12 @@ final class GeminiLiveSession: ObservableObject {
             audioEngine.stop()
         }
         currentAudioPowerLevel = 0.0
-        print("[GeminiLiveSession] Mic capture stopped")
+        print("[LiveVoiceSession] Mic capture stopped")
     }
 
     /// Compute an RMS-style power level (0-1) from an audio buffer —
     /// used to drive the waveform animation.
-    private static func audioPowerLevel(from buffer: AVAudioPCMBuffer) -> CGFloat {
+    nonisolated private static func audioPowerLevel(from buffer: AVAudioPCMBuffer) -> CGFloat {
         guard let channelData = buffer.floatChannelData?[0] else { return 0 }
         let frameLength = Int(buffer.frameLength)
         guard frameLength > 0 else { return 0 }
@@ -664,15 +576,25 @@ final class GeminiLiveSession: ObservableObject {
         return CGFloat(min(1.0, rms * 5.0))
     }
 
-    // MARK: - Gemini Event Handling
+    // MARK: - Voice Event Handling
 
-    private func handleGeminiEvent(_ event: GeminiLiveEvent) {
+    private func handleVoiceEvent(_ event: LiveVoiceEvent) {
+        guard isActive else { return }
         switch event {
         case .setupComplete:
             // Already awaited in connect() — nothing to do here.
             break
 
+        case .speechStarted:
+            playbackCompletion?.cancel()
+            hasReceivedUserSpeechThisSession = true
+            clearScreenshotSuppression()
+            inputTranscript = ""
+            onSpeechStarted?()
+        case .speechEnded:
+            onProcessing?()
         case .audioChunk(let pcm24kHzData):
+            playbackCompletion?.cancel()
             audioPlayer.enqueueAudioChunk(pcm24kHzData)
             isModelSpeaking = true
 
@@ -688,31 +610,33 @@ final class GeminiLiveSession: ObservableObject {
             if areScreenshotsSuppressedUntilUserSpeaks {
                 areScreenshotsSuppressedUntilUserSpeaks = false
                 if isScreenshotStreamingEnabled {
-                    print("[GeminiLiveSession] 🔊 user spoke — screenshots resumed")
+                    print("[LiveVoiceSession] 🔊 user spoke — screenshots resumed")
                 } else {
-                    print("[GeminiLiveSession] 🔊 user spoke — screenshot streaming remains disabled")
+                    print("[LiveVoiceSession] 🔊 user spoke — screenshot streaming remains disabled")
                 }
             }
             sendCurrentStateScreenshotForUserTurnIfNeeded()
 
         case .outputTranscript:
-            // Output transcript is only useful for debugging now that the
-            // legacy [POINT:] tag fallback is gone — Gemini's computer
-            // control intent comes through submit_workflow_plan, not
-            // embedded markers in spoken text.
-            // Discard the chunk; the audio player handles user-facing
-            // narration directly.
             break
-
         case .turnComplete:
-            isModelSpeaking = false
-            onTurnComplete?()
-            // Reset transcripts so the next turn starts fresh.
+            guard toolTask == nil else { return }
             inputTranscript = ""
             didSendStateSyncScreenshotForCurrentUserTurn = false
-            toolCallsThisTurn = 0
+            playbackCompletion?.cancel()
+            playbackCompletion = Task { [weak self] in
+                guard let self else { return }
+                while audioPlayer.isPlaying {
+                    try? await Task.sleep(for: .milliseconds(35))
+                    guard !Task.isCancelled else { return }
+                }
+                guard isActive, !Task.isCancelled else { return }
+                isModelSpeaking = false
+                onTurnComplete?()
+            }
 
         case .interrupted:
+            playbackCompletion?.cancel()
             // User started speaking while the model was still talking.
             // Drop queued audio without restarting the engine — the model
             // will start streaming new audio for its next response and the
@@ -725,26 +649,12 @@ final class GeminiLiveSession: ObservableObject {
             handleToolCall(id: id, name: name, args: args)
 
         case .unexpectedDisconnect(let error):
-            // Server/network closed the socket without us asking. Try to
-            // reconnect rather than tearing the whole session down — the
-            // user is probably mid-utterance and a brief gap is far less
-            // disruptive than killing the overlay outright.
-            print("[GeminiLiveSession] Unexpected disconnect — \(error.localizedDescription); attempting reconnect")
-            guard isActive, !reconnectInFlight else { return }
+            guard isDirectAudio else { onError?(error); return }
+            guard !reconnectInFlight else { return }
+            reconnectInFlight = true
             Task { await self.attemptReconnect(after: error) }
-
         case .error(let error):
-            // Transparent reconnect before propagating: network blips and
-            // the server's ~15min session ceiling otherwise force the user
-            // to restart a live conversation. Only surface the error if
-            // every retry fails or the session was already being torn
-            // down deliberately (isActive == false).
-            guard isActive, !reconnectInFlight else {
-                onError?(error)
-                stop()
-                return
-            }
-            Task { await self.attemptReconnect(after: error) }
+            onError?(error)
         }
     }
 
@@ -753,71 +663,64 @@ final class GeminiLiveSession: ObservableObject {
     /// see a "session ended" flash — just a brief gap in mic streaming
     /// until the reconnect lands.
     private func attemptReconnect(after originalError: Error) async {
-        reconnectInFlight = true
+        guard isActive else { return }
         defer { reconnectInFlight = false }
 
         // Tear down just the transport bits. Keep `isActive = true` so the
         // rest of the app treats this as a live session the whole time.
         stopPeriodicScreenshotUpdates()
-        stopMicCapture()
-        geminiClient.disconnect()
+        isModelSpeaking = false
+        audioPlayer.clearQueuedAudio()
+        liveClient.disconnect()
 
         while reconnectAttemptIndex < Self.maxReconnectAttempts {
             reconnectAttemptIndex += 1
             let backoffSeconds = pow(2.0, Double(reconnectAttemptIndex - 1)) * 0.5
-            print("[GeminiLiveSession] 🔁 reconnect attempt \(reconnectAttemptIndex)/\(Self.maxReconnectAttempts) in \(backoffSeconds)s")
+            print("[LiveVoiceSession] 🔁 reconnect attempt \(reconnectAttemptIndex)/\(Self.maxReconnectAttempts) in \(backoffSeconds)s")
             try? await Task.sleep(nanoseconds: UInt64(backoffSeconds * 1_000_000_000))
 
             // If the user explicitly stopped the session while we were
             // waiting, bail out silently.
             guard isActive else {
-                print("[GeminiLiveSession] reconnect aborted — session no longer active")
+                print("[LiveVoiceSession] reconnect aborted — session no longer active")
                 return
             }
 
             do {
-                let apiKey = try await fetchAPIKey()
-                try await geminiClient.connect(apiKey: apiKey, systemPrompt: systemPrompt)
+                let apiKey = try fetchAPIKey()
+                try await liveClient.connect(apiKey: apiKey, systemPrompt: sessionInstructions)
+                guard isActive else { liveClient.disconnect(); return }
                 // Gemini's server-side context was lost — force the next
                 // tick to send a fresh frame regardless of hash.
                 lastSentScreenshotHashByScreenLabel.removeAll()
-                await captureAndProcessFrameForGemini()
-                try startMicCapture()
-                audioPlayer.startPlaying()
+                await captureAndProcessFrame()
+                guard isActive else { return }
                 startPeriodicScreenshotUpdates()
                 reconnectAttemptIndex = 0
-                print("[GeminiLiveSession] ✅ reconnected successfully")
+                print("[LiveVoiceSession] ✅ reconnected successfully")
                 return
             } catch {
-                print("[GeminiLiveSession] reconnect attempt \(reconnectAttemptIndex) failed: \(error.localizedDescription)")
+                print("[LiveVoiceSession] reconnect attempt \(reconnectAttemptIndex) failed: \(error.localizedDescription)")
             }
         }
 
         // Exhausted all retries — now surface the original error.
         reconnectAttemptIndex = 0
-        print("[GeminiLiveSession] ✗ reconnect exhausted — reporting error")
+        print("[LiveVoiceSession] ✗ reconnect exhausted — reporting error")
         onError?(originalError)
-        stop()
     }
 
     // MARK: - Tool Call Dispatch
 
-    /// Track tool calls within the current Gemini turn so we can detect
-    /// and warn about duplicate calls (which would narrate twice).
-    private var toolCallsThisTurn: Int = 0
-
-    /// Gemini's turn is paused until we send a toolResponse back, so this
-    /// runs the handler on a Task and replies as soon as we have a result.
-    /// Handlers are resolved from CompanionManager via the onPoint/onWorkflow
-    /// callbacks; if neither is set we send a benign empty response so the
-    /// model can continue its turn instead of hanging.
     private func handleToolCall(id: String, name: String, args: [String: Any]) {
-        toolCallsThisTurn += 1
-        if toolCallsThisTurn > 1 {
-            print("[GeminiLiveSession] ⚠️ Gemini called \(toolCallsThisTurn) tools in one turn — this will cause double narration. Prompt likely needs tightening.")
+        guard hasReceivedUserSpeechThisSession else {
+            liveClient.sendToolResponse(id: id, name: name, response: ["ok": false, "reason": "waiting_for_speech"])
+            return
         }
-        print("[GeminiLiveSession] ← toolCall #\(toolCallsThisTurn) \(name) id=\(id) args=\(args)")
-
+        guard toolTask == nil else {
+            liveClient.sendToolResponse(id: id, name: name, response: ["ok": false, "reason": "action_in_progress"])
+            return
+        }
         // Gemini often narrates a short intro ("sure, let me check...") BEFORE
         // emitting the tool call, then a proper response after the tool returns.
         // That reads as "speaking twice" to users. Drop whatever's queued the
@@ -825,21 +728,13 @@ final class GeminiLiveSession: ObservableObject {
         audioPlayer.clearQueuedAudio()
         isModelSpeaking = false
 
-        let screenshot = latestCapture?.imageData
-
-        Task {
+        onProcessing?()
+        toolTask = Task {
+            defer { toolTask = nil }
+            guard isActive, !Task.isCancelled else { return }
             var response: [String: Any] = ["ok": false, "error": "tool_unavailable"]
 
             switch name {
-            case "point_at_element":
-                let label = (args["label"] as? String) ?? ""
-                let box2D = (args["box_2d"] as? [Int]).flatMap { $0.count == 4 ? $0 : nil }
-                if !label.isEmpty, let handler = onPointAtElement {
-                    response = await handler(id, label, box2D, screenshot)
-                } else {
-                    print("[GeminiLiveSession] point_at_element called with no handler or empty label")
-                }
-
             case "submit_workflow_plan":
                 let goal = (args["goal"] as? String) ?? ""
                 let app = (args["app"] as? String) ?? ""
@@ -847,7 +742,7 @@ final class GeminiLiveSession: ObservableObject {
                 if !goal.isEmpty, !steps.isEmpty, let handler = onSubmitWorkflowPlan {
                     response = await handler(id, goal, app, steps)
                 } else {
-                    print("[GeminiLiveSession] submit_workflow_plan called with no handler or empty steps")
+                    print("[LiveVoiceSession] submit_workflow_plan called with no handler or empty steps")
                 }
 
             case "create_note":
@@ -859,16 +754,16 @@ final class GeminiLiveSession: ObservableObject {
                 if !body.isEmpty, let handler = onCreateNote {
                     response = await handler(id, title, body)
                 } else {
-                    print("[GeminiLiveSession] create_note called with no handler or empty body")
+                    print("[LiveVoiceSession] create_note called with no handler or empty body")
                 }
 
             default:
-                print("[GeminiLiveSession] unknown tool \(name) — ignoring")
+                print("[LiveVoiceSession] unknown tool \(name) — ignoring")
                 response = ["ok": false, "error": "unknown_tool"]
             }
 
-            print("[GeminiLiveSession] → toolResponse \(name) id=\(id) response=\(response)")
-            geminiClient.sendToolResponse(id: id, name: name, response: response)
+            guard isActive, !Task.isCancelled else { return }
+            liveClient.sendToolResponse(id: id, name: name, response: response)
         }
     }
 }

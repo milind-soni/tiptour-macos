@@ -2,51 +2,105 @@ import SwiftUI
 
 struct ProviderSetupView: View {
     @ObservedObject var companionManager: CompanionManager
+    var showSpeechModels = true
 
     var body: some View {
+        let provider = companionManager.voiceProvider
         VStack(alignment: .leading, spacing: 16) {
-            ModeSelectionView(companionManager: companionManager)
-            ProviderKeyCard(mode: companionManager.selectedMode,
-                onKeyChanged: companionManager.refreshProviderKeyStatus)
-                .id(companionManager.selectedMode)
-            Text("Your choice is saved. You can switch modes here any time.")
-                .font(.system(size: 11))
-                .foregroundColor(DS.Colors.textTertiary)
+            Picker("Voice provider", selection: Binding(
+                get: { companionManager.voiceProvider },
+                set: companionManager.selectVoiceProvider
+            )) {
+                ForEach(VoiceProvider.allCases) { choice in Text(choice.title).tag(choice) }
+            }
+            .labelsHidden()
+            .pickerStyle(.segmented)
+            .controlSize(.large)
+            .pointerCursor()
+            ProviderKeyCard(title: "\(provider.title) API key",
+                            detail: "\(provider.modelTitle) receives your speech or transcript and any enabled screen context. Your key stays in Keychain.",
+                            keyName: provider.keyName, keyPageURL: provider.keyPageURL,
+                            onKeyChanged: companionManager.refreshProviderKeyStatus)
+                .id(provider)
+            if showSpeechModels {
+                SpeechModelPicker(companionManager: companionManager)
+            }
+        }
+        .disabled(companionManager.voiceState != .idle)
+        if companionManager.voiceState != .idle {
+            Button("Stop voice to change settings", action: companionManager.stopVoiceSession)
+                .buttonStyle(.link)
+                .pointerCursor()
         }
     }
 }
 
-struct ModeSelectionView: View {
+private struct SpeechModelPicker: View {
     @ObservedObject var companionManager: CompanionManager
+    @State private var availableModels = HexSpeechModel.commonModels
+    @State private var refreshID = UUID()
+    @State private var refreshError: String?
+
+    private var models: [HexSpeechModel] {
+        if let selected = companionManager.speechModel, !availableModels.contains(where: { $0.id == selected.id }) {
+            return [selected] + availableModels
+        }
+        return availableModels
+    }
 
     var body: some View {
-        VStack(spacing: 8) {
-            ForEach(TipTourMode.allCases) { mode in
-                Button { companionManager.setSelectedMode(mode) } label: {
-                    HStack(alignment: .top, spacing: 10) {
-                        Image(systemName: mode.systemImage).frame(width: 18)
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(mode == .jev ? "JEV · Text" : "Gemini · Voice")
-                                .font(.system(size: 13, weight: .semibold))
-                            Text(mode.summary).font(.system(size: 11))
-                                .foregroundColor(DS.Colors.textSecondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                        Spacer(minLength: 0)
-                        Image(systemName: companionManager.selectedMode == mode ? "checkmark.circle.fill" : "circle")
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("Speech input").font(.system(size: 13, weight: .semibold))
+                Spacer()
+                Picker("Speech input", selection: Binding(
+                    get: { companionManager.speechModel?.id ?? "" },
+                    set: { identifier in companionManager.selectSpeechModel(models.first { $0.id == identifier }) }
+                )) {
+                    Text("Direct audio").tag("")
+                    Divider()
+                    ForEach(models) { model in
+                        Text("Hex · \(model.name)" + (model.installed == false ? " (download in Hex)" : ""))
+                            .tag(model.id)
                     }
-                    .foregroundColor(companionManager.selectedMode == mode ? DS.Colors.accent : DS.Colors.textSecondary)
-                    .padding(12)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(RoundedRectangle(cornerRadius: 10)
-                        .fill(companionManager.selectedMode == mode ? DS.Colors.accent.opacity(0.1) : DS.Colors.surface1))
-                    .contentShape(RoundedRectangle(cornerRadius: 10))
                 }
-                .buttonStyle(.plain)
+                .labelsHidden()
                 .pointerCursor()
-                .disabled(companionManager.isTextCommandRunning)
-                .accessibilityLabel("Select \(mode.title)")
-                .accessibilityValue(companionManager.selectedMode == mode ? "Selected" : "Not selected")
+                .frame(maxWidth: 265)
+            }
+            Text(companionManager.speechModel == nil
+                ? "Press Control + Option to talk. Press again to end the conversation."
+                : "Press Control + Option to record, then again to send. Hex transcribes on this Mac. Only the transcript goes to \(companionManager.voiceProvider.title) for a spoken reply, along with enabled screen context.")
+                .fixedSize(horizontal: false, vertical: true)
+            HStack {
+                if HexSpeech.executable == nil {
+                    Link("Get Hex ↗", destination: URL(string: "https://github.com/anomalyco/hex/releases")!)
+                        .pointerCursor()
+                } else {
+                    Button("Open Hex ↗") {
+                        if let executable = HexSpeech.executable, executable.path.contains(".app/") {
+                            NSWorkspace.shared.open(executable.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent())
+                        } else {
+                            NSWorkspace.shared.open(URL(string: "https://github.com/anomalyco/hex/releases")!)
+                        }
+                    }.pointerCursor()
+                    Button("Refresh models") { refreshID = UUID() }.pointerCursor()
+                }
+            }
+            .buttonStyle(.link)
+            if let refreshError { Text(refreshError).fixedSize(horizontal: false, vertical: true) }
+        }
+        .font(.system(size: 12))
+        .foregroundStyle(DS.Colors.textSecondary)
+        .padding(15)
+        .background(DS.Colors.surface1, in: RoundedRectangle(cornerRadius: 10))
+        .task(id: refreshID) {
+            guard HexSpeech.executable != nil else { return }
+            do {
+                availableModels = try await HexSpeech.listModels()
+                refreshError = nil
+            } catch {
+                if !Task.isCancelled { refreshError = error.localizedDescription }
             }
         }
     }
@@ -56,84 +110,135 @@ struct ProviderKeyCard: View {
     private let title: String
     private let detail: String
     private let keyName: String
+    private let keyPageURL: URL?
     private let onKeyChanged: () -> Void
     @State private var input = ""
     @State private var hasSavedKey = false
-    @State private var status = ""
+    @State private var isEditing = false
+    @State private var isConfirmingRemoval = false
+    @State private var errorText: String?
+    @FocusState private var isKeyFocused: Bool
 
-    init(mode: TipTourMode, onKeyChanged: @escaping () -> Void = {}) {
-        self.init(
-            title: mode == .jev ? "JEV / TypeSafe key" : "Gemini key",
-            detail: mode.privacySummary,
-            keyName: mode.keyName,
-            onKeyChanged: onKeyChanged
-        )
-    }
-
-    /// For keys that are not tied to a mode, such as Elorian's.
-    init(title: String, detail: String, keyName: String, onKeyChanged: @escaping () -> Void = {}) {
+    init(title: String, detail: String, keyName: String, keyPageURL: URL? = nil, onKeyChanged: @escaping () -> Void = {}) {
         self.title = title
         self.detail = detail
         self.keyName = keyName
+        self.keyPageURL = keyPageURL
         self.onKeyChanged = onKeyChanged
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text(title).font(.system(size: 14, weight: .semibold))
+                Text(title).font(.system(size: 13, weight: .semibold))
                 Spacer()
-                Text(hasSavedKey ? "Key saved" : "Key needed")
-                    .font(.system(size: 11))
-                    .foregroundColor(hasSavedKey ? DS.Colors.success : DS.Colors.textTertiary)
+                if hasSavedKey {
+                    Label("Saved", systemImage: "checkmark")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(DS.Colors.success)
+                } else if let keyPageURL {
+                    Link(destination: keyPageURL) {
+                        HStack(spacing: 3) {
+                            Text("Get key")
+                            Image(systemName: "arrow.up.right").font(.system(size: 10, weight: .semibold))
+                        }
+                        .foregroundStyle(DS.Colors.accentText)
+                    }
+                    .pointerCursor()
+                    .help(keyPageURL.absoluteString)
+                }
             }
             Text(detail)
-                .font(.system(size: 12))
-                .foregroundColor(DS.Colors.textSecondary)
+                .foregroundStyle(DS.Colors.textSecondary)
                 .fixedSize(horizontal: false, vertical: true)
-            SecureField(hasSavedKey ? "Paste a replacement key" : "Paste your API key", text: $input)
-                .textFieldStyle(.roundedBorder)
-                .accessibilityLabel("\(title) API key")
-                .onSubmit { save() }
-            HStack {
-                Button("Save key", action: save)
-                    .disabled(input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    .pointerCursor()
-                Button("Remove key") {
-                    if KeychainStore.delete(forKey: keyName) {
-                        hasSavedKey = false
-                        input = ""
-                        status = "Removed"
-                        onKeyChanged()
+            if !hasSavedKey || isEditing {
+                SecureField("Paste your API key", text: $input)
+                    .textFieldStyle(.roundedBorder)
+                    .controlSize(.large)
+                    .focused($isKeyFocused)
+                    .accessibilityLabel(title)
+                    .onSubmit(save)
+                HStack {
+                    if hasSavedKey {
+                        Button("Cancel", action: resetEditor).pointerCursor()
                     } else {
-                        status = "Could not remove the key. Try again."
+                        Label("macOS Keychain", systemImage: "lock")
+                            .foregroundStyle(DS.Colors.textSecondary)
                     }
+                    Spacer()
+                    Button("Save key", action: save)
+                        .buttonStyle(.borderedProminent)
+                        .tint(DS.Colors.accent)
+                        .disabled(trimmedInput.isEmpty)
+                        .pointerCursor(isEnabled: !trimmedInput.isEmpty)
                 }
-                .disabled(!hasSavedKey)
-                .pointerCursor()
-
+            } else if isConfirmingRemoval {
+                HStack {
+                    Text("Remove this key?")
+                    Spacer()
+                    Button("Cancel", action: resetEditor).pointerCursor()
+                    Button("Remove", role: .destructive, action: removeKey).pointerCursor()
+                }
+            } else {
+                HStack {
+                    Button("Replace…") {
+                        isEditing = true
+                        isKeyFocused = true
+                    }
+                    .pointerCursor()
+                    Button("Remove…") { isConfirmingRemoval = true }.pointerCursor()
+                }
             }
-            if !status.isEmpty {
-                Text(status).font(.system(size: 11)).foregroundColor(DS.Colors.textSecondary)
+            if let errorText {
+                Text(errorText)
+                    .foregroundStyle(DS.Colors.warningText)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            Text("Stored securely in macOS Keychain.")
-                .font(.system(size: 10)).foregroundColor(DS.Colors.textTertiary)
         }
-        .padding(12)
-        .background(RoundedRectangle(cornerRadius: 12).fill(DS.Colors.surface1))
+        .font(.system(size: 12))
+        .padding(15)
+        .background(DS.Colors.surface1, in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(DS.Colors.borderSubtle))
         .onAppear { hasSavedKey = !(KeychainStore.get(forKey: keyName) ?? "").isEmpty }
+        .onReceive(NotificationCenter.default.publisher(for: Self.keyDidChange)) { notification in
+            guard notification.object as? String == keyName else { return }
+            hasSavedKey = !(KeychainStore.get(forKey: keyName) ?? "").isEmpty
+            resetEditor()
+        }
+        .onDisappear(perform: resetEditor)
+    }
+
+    // Settings and the menu can both have the same key editor mounted.
+    private static let keyDidChange = Notification.Name("TipTourProviderKeyDidChange")
+
+    private var trimmedInput: String { input.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    private func resetEditor() {
+        input = ""
+        isEditing = false
+        isConfirmingRemoval = false
+        errorText = nil
     }
 
     private func save() {
-        let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        if KeychainStore.set(trimmed, forKey: keyName) {
-            hasSavedKey = true
-            input = ""
-            status = "Saved"
-            onKeyChanged()
-        } else {
-            status = "Could not save to Keychain. Try again."
+        guard !trimmedInput.isEmpty else { return }
+        guard KeychainStore.set(trimmedInput, forKey: keyName) else {
+            errorText = "Couldn’t save to Keychain. Try again."
+            return
         }
+        didChangeKey()
+    }
+
+    private func removeKey() {
+        guard KeychainStore.delete(forKey: keyName) else {
+            errorText = "Couldn’t remove the key from Keychain. Try again."
+            return
+        }
+        didChangeKey()
+    }
+
+    private func didChangeKey() {
+        NotificationCenter.default.post(name: Self.keyDidChange, object: keyName)
+        onKeyChanged()
     }
 }

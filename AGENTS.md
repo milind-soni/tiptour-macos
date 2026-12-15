@@ -4,69 +4,59 @@ This file is the source of truth for coding agents; CLAUDE.md is a symlink.
 
 ## Product
 
-macOS 14.2+ menu bar-only SwiftUI/AppKit app (`LSUIElement=true`). Two provider modes ship together on `main`:
+TipTour is a voice-only menu bar app for macOS 14.2+ (`LSUIElement=true`). Control + Option opens a nonactivating popup on the cursor display and starts listening. Escape and the stop button cancel the session. Control + Shift paints focus context.
 
-- **Gemini realtime**: Ctrl+Option toggles a voice session. Audio and optional screenshots go directly to Gemini using the user's Keychain key. One tool per user turn: a single desktop workflow action or the existing Apple Notes convenience action.
-- **JEV text**: Ctrl+K opens the command panel. TypeSafe's `jev-latest` classifies locally detected screen labels and locations. JEV selects click/double-click/right-click targets, not prose or pixels. It acts on the top-ranked target without minimum probability or absent-score cutoffs. Its bounded loop stops on an explicit none choice, task completion, malformed responses, cancellation, action rejection/pause/failure, or 12 actions, with a final observation after the last action.
-
-JEV is the default selected mode. Onboarding is Choose mode → Save that mode’s API key → Grant its permissions; Gemini additionally requires microphone access. The previous onboarding flag is migrated to a new mode-setup completion flag so existing users also choose a mode. Settings → Models shows the selector and only the selected mode’s key input. Keys are stored only in macOS Keychain; no environment, sibling project, or hosted-key fallback. The UI must report Keychain errors accurately.
-
-**Learn from a video** (any mode): the menu bar panel takes a tutorial link or video file. TipTour downloads it with the user's own `yt-dlp` (or reads the file), cuts it into ≤90 s overlapping parts with AVFoundation, and Elorian (`elorian-1-agent`, the user's Keychain key) watches each part in a polled background run and returns tour steps (action, label, description, normalized box, time). Steps are stitched, a target crop is cut from the video per step, and the tour is saved in Application Support. Playing a tour points at each target and waits for the user to do the step (no buttons; Escape stops); it never clicks. Uploaded videos are deleted from Elorian after every build.
-
-No Claude/Hermes integration, separate Flash Lite matcher, image-generation service, screen-recording pipeline, or Worker proxy is bundled. Do not reintroduce them without an explicit user request.
+- Settings → Voice selects Gemini 4 Live (`gemini-4-live`) or OpenAI GPT-Realtime-2.1 (`gpt-realtime-2.1`). Gemini is the default. Use only the user's macOS Keychain key for the selected provider. Report save and removal failures accurately. Never read keys from environment variables, siblings or a hosted service.
+- Direct audio opens the microphone before the socket handshake. The next shortcut ends the conversation. With a Hex model selected, the next shortcut submits one local recording for transcription. Only the transcript and enabled context go to the provider for a spoken reply.
+- Setup requires the selected provider's key, Microphone, Accessibility, Screen Recording, and Screen Content. Remote Screenshots controls off-device images independently of local grounding. The CUA switch gates input. Auto-click off allows point-only guidance.
+- Business Hand and Neko are mutually exclusive pointer styles for guidance. Keep the desktop clear between requests.
+- No text input mode, hosted proxy, separate planner, image generation, or video capture pipeline is bundled. Do not introduce them without a request.
 
 ## Architecture
 
-- `CompanionManager` persists the selected mode, initializes Gemini only when used, gates mode-specific shortcuts, and coordinates hotkeys, provider sessions, focus highlight, permissions, and overlay state. It owns the cancellable JEV task and prevents overlapping text/voice runs.
-- `TipTourEngine` is the shared facade for perception, exact targets, workflow submission, action history, and localhost harness operations. `WorkflowRunner` owns pauses, per-operation tokens, target resolution, and post-action checks. `ActionExecutor`/`TipTourActionDriver` deliver CUA input. Never bypass these boundaries.
-- Ground exact local IDs/marks first, then AX, browser DOM/CDP, local CoreML/OCR, and finally Gemini screenshot coordinates. JEV never invents coordinates and never walks stale alternative rankings after a failed action.
-- JEV runs local detection while active without changing the user's persisted Accurate Grounding setting. Its command panel freezes position during execution; Escape/Stop cancels the task and active workflow.
-- Ctrl+Shift paints focus context for Gemini. Ctrl+Option+Command is a Speak/Type/Highlight input chooser, not an extra model mode.
-- Auto-click controls action delivery; Gemini supports point-only guidance, while JEV requires auto-click. CUA's toggle gates all desktop actions. Screenshots controls remote images, not local perception. Microphone is needed only for Gemini.
-- AX is enabled for Electron on app activation. Preserve batched AX reads, messaging timeouts, target app pinning, clipboard/selected-range protections, and event-driven detection refreshes.
-- The localhost harness (`127.0.0.1:19474`) exposes the engine to developer clients. `/v1/agent-contract` is canonical. Preserve trace IDs, single-action workflow limits, and explicit deterministic `/v1/tasks` sequences.
-- Portable app instructions live in `TipTour/Skills/**/SKILL.md`; precedence is user overrides, project skills, then bundled skills. General documentation belongs outside the app target.
-- Tutorial tours ground each step through `ElementResolver` by label first (AX, browser DOM, local perception). Only when that misses and Remote Screenshots is on does Elorian point on a screenshot resized to 1000×1000 (fast mode, `tool_choice: none`), with the step's video crop as a reference image; its point then goes back through `ElementResolver` for local refinement. While a step waits, `isTutorialTourHoldingPointer` keeps the overlay pointer on the target.
+- `CompanionManager` owns the shortcut, cancellable session, Hex recorder, popup, provider callbacks, focus highlight, permissions and detection. Guard callbacks against stopped sessions. Keep voice tools to a single workflow action per spoken turn or the Apple Notes convenience action.
+- `LiveVoiceSession` manages ordered bounded microphone buffering, playback, opt-in image transport and tool dispatch. Direct input is 16 kHz for Gemini and 24 kHz for OpenAI. Both return 24 kHz PCM. Hex transcribes private temporary WAV files with an explicit model ID. Always clean up on completion and cancellation.
+- `TipTourEngine` is the shared facade for perception, exact targets, workflow submission, history and localhost operations. `WorkflowRunner` owns pauses, per-operation tokens, target resolution and post-action checks. Only `ActionExecutor` and `TipTourActionDriver` deliver input.
+- Use exact local IDs or marks, then AX, browser DOM/CDP, local CoreML/OCR, and finally provider screenshot coordinates. Preserve Electron AX activation, batched reads, messaging timeouts, target pinning, clipboard and selected-range protections, and event-driven refreshes.
+- The Rust CUA macOS crates are compiled into a static library by Xcode. Keep the C ABI small, refuse protected prompts, and release Rust-owned strings with `tiptour_free`. Never retry an action through a different input path after a CUA refusal.
+- The localhost harness on `127.0.0.1:19474` shares the engine. `/v1/agent-contract` is canonical. Keep trace IDs, single-action workflow limits, and deterministic `/v1/tasks` sequences.
+- Portable instructions live in `TipTour/Skills/**/SKILL.md`. User overrides precede project skills, then bundled skills. Keep general documentation outside the app target.
 
 ## Key files
 
 | File | Purpose |
 | --- | --- |
-| `TipTour/App/CompanionManager.swift` | Shared state, provider coordination, hotkeys, highlight and detection lifecycle |
-| `TipTour/Perception/LocalTargetContinuity.swift` | Matches the same label/source/display across small detection bounds changes before execution (~20 lines) |
-| `TipTour/Core/TipTourMode.swift` | JEV-first mode defaults, key/shortcut metadata and permission requirements (~30 lines) |
-| `TipTour/Core/TipTourEngine.swift` | Grounding, execution, validation and local harness facade |
-| `TipTour/Jev/JevClient.swift` | Keychain-authenticated TypeSafe API client |
-| `TipTour/Jev/JevGrounding.swift` | Bounded candidate requests and validated decisions |
-| `TipTour/Jev/JevPointerLoop.swift` | Cancellable JEV action loop and immutable UI snapshots |
-| `TipTour/Jev/JevStepPanelView.swift` | Decision progress in the text panel |
-| `TipTour/Voice/GeminiLiveSession.swift` | Realtime session, microphone, screenshots and tool callbacks |
-| `TipTour/Voice/GeminiLiveClient.swift` | Gemini WebSocket protocol and tool declarations |
-| `TipTour/UI/ProviderSetupView.swift` | Mode selector and Keychain key cards (modes and Elorian) |
-| `TipTour/UI/CompanionPanelView.swift` | Compact mode hints, permissions and action controls |
-| `TipTour/UI/TipTourSettingsView.swift` | Models, desktop actions, privacy, permissions and advanced options |
-| `TipTour/UI/TextCommandPanelManager.swift` | Cursor-following, resizable command panel |
-| `TipTour/UI/TextCommandPanelView.swift` | JEV input, stop control and results |
-| `TipTour/Utilities/KeychainStore.swift` | Device-local provider credential storage |
-| `TipTour/Tutorials/TutorialTour.swift` | Tour model, Elorian answer parsing/salvage, part stitching, captions, prompts (~540 lines) |
-| `TipTour/Tutorials/ElorianClient.swift` | Keychain-authenticated Elorian client: uploads, polled background runs, fast pointing (~330 lines) |
-| `TipTour/Tutorials/TutorialVideoPreparer.swift` | yt-dlp/file input, ≤90 s AVFoundation parts, per-step target crops (~350 lines) |
-| `TipTour/Tutorials/TutorialTourBuilder.swift` | Video → saved tour pipeline; always deletes uploads (~210 lines) |
-| `TipTour/Tutorials/TutorialTourPlayer.swift` | Step-by-step playback: grounding, held pointer, advancing on the user’s own actions (~430 lines) |
-| `TipTour/Tutorials/TutorialTourCardPanel.swift` | Click-through tour card at the bottom of the screen (~190 lines) |
-| `TipTour/Tutorials/TutorialTourController.swift` | Panel-facing build/playback state (~110 lines) |
-| `TipTour/Tutorials/TutorialToursPanelSection.swift` | "Learn from a video" section of the menu bar panel (~200 lines) |
-| `TipTour/Tutorials/TutorialTourLibrary.swift` | Saved tours in Application Support (~65 lines) |
+| `TipTour/App/CompanionManager.swift` | Session, permissions, context, provider coordination and tool handling (~2,400 lines) |
+| `TipTour/Core/TipTourEngine.swift` | Grounding, execution, validation and harness facade |
+| `TipTour/Perception/LocalTargetContinuity.swift` | Validate detection geometry across refreshes (~20 lines) |
+| `TipTour/Actions/ActionExecutor.swift` | Driver gates, target pinning, selection and clipboard protections (~970 lines) |
+| `TipTour/Actions/RustCuaDriver.swift` | Swift adapter for CUA, AX and application launch (~150 lines) |
+| `RustDriver/lib.rs` | CUA input, window enumeration and CDP exports (~150 lines) |
+| `RustDriver/TipTourDriver.h` | C bridge declarations (~10 lines) |
+| `RustDriver/Cargo.toml` | Locked static library dependencies (~20 lines) |
+| `scripts/build-driver.sh` | Download verified source and build each architecture (~50 lines) |
+| `TipTour/Voice/VoiceProvider.swift` | Model IDs, Keychain names, rates and events (~40 lines) |
+| `TipTour/Voice/LiveVoiceSession.swift` | Mic, playback, screenshot and tool lifecycle (~770 lines) |
+| `TipTour/Voice/LiveVoiceClient.swift` | WebSockets, shared tools and Gemini protocol (~630 lines) |
+| `TipTour/Voice/OpenAIRealtime.swift` | Realtime setup, events and function results (~75 lines) |
+| `TipTour/Voice/HexSpeech.swift` | Hex catalog, local recording and transcription (~130 lines) |
+| `TipTour/Voice/PCM16AudioConverter.swift` | Downmix and resample capture buffers (~165 lines) |
+| `TipTour/UI/VoicePanel.swift` | Reactive floating transcript, send, stop and Escape handling (~175 lines) |
+| `TipTour/UI/ProviderSetupView.swift` | Provider selection, key editor and Hex catalog (~245 lines) |
+| `TipTour/UI/CompanionPanelView.swift` | Setup, start/stop, quick controls and menu utilities (~275 lines) |
+| `TipTour/UI/TipTourSettingsView.swift` | Voice, actions, privacy, permissions and appearance (~340 lines) |
+| `TipTour/UI/BusinessHandCursorView.swift` | Pointer rendering and motion (~90 lines) |
+| `TipTour/Utilities/KeychainStore.swift` | Device-local provider credentials (~100 lines) |
+| `TipTourTests/VoiceTests.swift` | Protocol, offline audio, shortcut and targeting tests (~150 lines) |
+| `scripts/test-voice.sh` | Isolated Swift test package (~20 lines) |
 
-See `docs/source-layout.md` for the remaining directory responsibilities.
+See `docs/source-layout.md` for other directories.
 
 ## Build and verification
 
-Open `tiptour-macos.xcodeproj`, select TipTour, set the signing team, and build/run in Xcode.
+Use Xcode and Rust 1.97.1 via rustup. Universal builds require `rustup target add aarch64-apple-darwin x86_64-apple-darwin`. Set your signing team in Xcode. Build with `xcodebuild -project tiptour-macos.xcodeproj -scheme tiptour-macos -configuration Debug build`. First build fetches checksum-verified CUA 0.76.3 and locked crates. Cache files stay in `.build/cua`. Update the source tag, archive checksum, Cargo versions, lockfile and license notices together.
 
-**Do NOT run `xcodebuild` from the terminal** — it invalidates TCC permissions and the app will need to re-request screen recording/accessibility access. Pure Swift parsing/typechecking and isolated tests are permitted without replacing or launching the installed app. Run `scripts/test-jev.sh` for the JEV decision suite and `scripts/test-tutorials.sh` for the tutorial-tour suite.
-
-Known non-blocking Swift 6 concurrency and deprecated `onChange` warnings must not be fixed as incidental cleanup.
+Run `scripts/test-voice.sh` and, after building once, `cargo test --locked --manifest-path RustDriver/Cargo.toml`. Rebuilt apps may need Screen Recording and Accessibility reapproved. Do not fix known non-blocking Swift 6 concurrency or deprecated `onChange` warnings as incidental cleanup.
 
 ## Code Style & Conventions
 
@@ -102,7 +92,6 @@ IMPORTANT: Follow these naming rules strictly. Clarity is the top priority.
 - Do not add features, refactor code, or make "improvements" beyond what was asked
 - Do not add docstrings, comments, or type annotations to code you did not change
 - Do not try to fix the known non-blocking warnings (Swift 6 concurrency, deprecated onChange)
-- Do not run `xcodebuild` from the terminal — it invalidates TCC permissions
 
 ## Git Workflow
 

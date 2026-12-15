@@ -56,7 +56,7 @@ enum DS {
         static let textSecondary = Color(hex: "#ADB5B2")
 
         /// Tertiary text — very muted, used for section labels, timestamps, disabled text.
-        static let textTertiary = Color(hex: "#6B736F")
+        static let textTertiary = Color(hex: "#929B97")
 
         /// Text used on top of the accent fill (#2563eb blue), like the primary button label.
         /// White on #2563eb achieves ~5.1:1 contrast — WCAG AA compliant.
@@ -876,5 +876,43 @@ extension Color {
         let blue = nsColor.blueComponent + (1.0 - nsColor.blueComponent) * fraction
 
         return Color(red: red, green: green, blue: blue)
+    }
+}
+
+struct PanelRowStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var isEnabled
+    @State private var isHovered = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .contentShape(Rectangle())
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(configuration.isPressed ? DS.Colors.surface4 : DS.Colors.surface3)
+                    .opacity(isEnabled && (isHovered || configuration.isPressed) ? 1 : 0)
+            )
+            .opacity(isEnabled ? 1 : 0.55)
+            .onHover { isHovered = $0 }
+            .pointerCursor(isEnabled: isEnabled)
+    }
+}
+
+struct ShortcutKeys: View {
+    let shortcut: String
+
+    var body: some View {
+        HStack(spacing: 3) {
+            ForEach(shortcut.components(separatedBy: "+"), id: \.self) { key in
+                Text(key == "Ctrl" ? "⌃" : key == "Option" ? "⌥" : key)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(DS.Colors.textSecondary)
+                    .frame(minWidth: 20, minHeight: 20)
+                    .background(DS.Colors.surface2, in: RoundedRectangle(cornerRadius: 5))
+                    .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(DS.Colors.borderStrong, lineWidth: 0.7))
+            }
+        }
+        .fixedSize()
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(shortcut)
     }
 }

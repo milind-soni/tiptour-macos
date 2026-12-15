@@ -14,6 +14,7 @@ enum TipTourDefaults {
         case hasScreenContentPermission
         case isAccurateGroundingEnabled
         case isAutopilotEnabled
+        case isBusinessHandModeEnabled
         case isCuaActionDriverEnabled
         case isDetectionOverlayEnabled
         case isNekoModeEnabled
@@ -30,6 +31,7 @@ enum TipTourDefaults {
             Key.hasPreviouslyConfirmedScreenRecordingPermission.rawValue: false,
             Key.isAccurateGroundingEnabled.rawValue: false,
             Key.isAutopilotEnabled.rawValue: true,
+            Key.isBusinessHandModeEnabled.rawValue: true,
             Key.isCuaActionDriverEnabled.rawValue: true,
             Key.isDetectionOverlayEnabled.rawValue: false,
             Key.isNekoModeEnabled.rawValue: false,
@@ -38,9 +40,20 @@ enum TipTourDefaults {
         ])
     }
 
-    static var selectedMode: TipTourMode {
-        get { TipTourMode.restored(from: UserDefaults.standard.string(forKey: "selectedMode")) }
-        set { UserDefaults.standard.set(newValue.rawValue, forKey: "selectedMode") }
+    static var voiceProvider: VoiceProvider {
+        get { VoiceProvider(rawValue: UserDefaults.standard.string(forKey: "voiceProvider") ?? "") ?? .gemini }
+        set { UserDefaults.standard.set(newValue.rawValue, forKey: "voiceProvider") }
+    }
+
+    static var speechModel: HexSpeechModel? {
+        get {
+            guard let data = UserDefaults.standard.data(forKey: "hexSpeechModel") else { return nil }
+            return try? JSONDecoder().decode(HexSpeechModel.self, from: data)
+        }
+        set {
+            let data = newValue.flatMap { try? JSONEncoder().encode($0) }
+            UserDefaults.standard.set(data, forKey: "hexSpeechModel")
+        }
     }
 
     static var hasCompletedOnboarding: Bool {
@@ -66,6 +79,11 @@ enum TipTourDefaults {
     static var isAutopilotEnabled: Bool {
         get { bool(for: .isAutopilotEnabled) }
         set { set(newValue, for: .isAutopilotEnabled) }
+    }
+
+    static var isBusinessHandModeEnabled: Bool {
+        get { bool(for: .isBusinessHandModeEnabled) }
+        set { set(newValue, for: .isBusinessHandModeEnabled) }
     }
 
     static var isCuaActionDriverEnabled: Bool {
@@ -110,7 +128,7 @@ enum TipTourDefaults {
 
     private static func defaultBool(for key: Key) -> Bool {
         switch key {
-        case .isAutopilotEnabled, .isCuaActionDriverEnabled, .isScreenshotStreamingEnabled:
+        case .isAutopilotEnabled, .isBusinessHandModeEnabled, .isCuaActionDriverEnabled, .isScreenshotStreamingEnabled:
             return true
         case .hasCompletedOnboarding,
              .hasScreenContentPermission,

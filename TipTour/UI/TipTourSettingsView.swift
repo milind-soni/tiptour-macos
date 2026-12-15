@@ -1,245 +1,175 @@
 import AVFoundation
+import Combine
 import SwiftUI
+
+enum SettingsSection: String, CaseIterable, Identifiable {
+    case models = "Voice"
+    case actions = "Desktop actions"
+    case privacy = "Privacy"
+    case permissions = "Permissions"
+    case advanced = "Advanced"
+
+    var id: Self { self }
+    var title: String { rawValue }
+
+    var systemImage: String {
+        switch self {
+        case .models: return "waveform"
+        case .actions: return "cursorarrow.click"
+        case .privacy: return "lock"
+        case .permissions: return "checkmark.shield"
+        case .advanced: return "slider.horizontal.3"
+        }
+    }
+
+    func open() {
+        NotificationCenter.default.post(name: .tipTourOpenSettings, object: self)
+        NotificationCenter.default.post(name: .tipTourDismissPanel, object: nil)
+    }
+}
+
+@MainActor
+final class SettingsNavigation: ObservableObject {
+    @Published var section: SettingsSection = .models
+}
 
 struct TipTourSettingsView: View {
     @ObservedObject var companionManager: CompanionManager
-    @State private var selectedSection: SettingsSection = .models
-    private let sidebarWidth: CGFloat = 178
-    private let contentMaxWidth: CGFloat = 620
+    @ObservedObject var navigation: SettingsNavigation
 
     var body: some View {
         HStack(spacing: 0) {
             sidebar
-
-            Divider()
-                .background(DS.Colors.borderSubtle)
-
+            Rectangle().fill(DS.Colors.borderSubtle).frame(width: 0.5)
             ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    header
+                VStack(alignment: .leading, spacing: 20) {
+                    Text(navigation.section.title)
+                        .font(.system(size: 21, weight: .semibold))
                     selectedContent
                 }
-                .padding(.horizontal, 24)
-                .padding(.top, 28)
-                .padding(.bottom, 24)
-                .frame(maxWidth: contentMaxWidth, alignment: .leading)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(28)
+                .frame(maxWidth: 640, alignment: .leading)
+                .frame(maxWidth: .infinity)
             }
-            .scrollIndicators(.hidden)
+            .id(navigation.section)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .frame(minWidth: 700, minHeight: 500)
+        .foregroundStyle(DS.Colors.textPrimary)
         .background(DS.Colors.background)
+        .environment(\.colorScheme, .dark)
     }
 
     private var sidebar: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                SettingsPointerMark()
-                    .fill(DS.Colors.textSecondary)
-                    .frame(width: 18, height: 18)
-
-                Text("TipTour")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundColor(DS.Colors.textPrimary)
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 6) {
+                TipTourPointerIcon(color: DS.Colors.accentText, size: 22)
+                Text("TipTour").font(.system(size: 15, weight: .semibold))
             }
-            .padding(.bottom, 16)
+            .padding(.leading, 8)
+            .padding(.bottom, 18)
 
             ForEach(SettingsSection.allCases) { section in
-                sidebarButton(section)
+                let isSelected = navigation.section == section
+                Button { navigation.section = section } label: {
+                    HStack(spacing: 9) {
+                        Image(systemName: section.systemImage)
+                            .foregroundStyle(isSelected ? DS.Colors.accentText : DS.Colors.textSecondary)
+                            .frame(width: 18)
+                        Text(section.title)
+                        Spacer(minLength: 0)
+                    }
+                    .font(.system(size: 13, weight: isSelected ? .semibold : .regular))
+                    .padding(.horizontal, 10)
+                    .frame(height: 33)
+                }
+                .buttonStyle(PanelRowStyle())
+                .background(isSelected ? DS.Colors.surface4 : .clear, in: RoundedRectangle(cornerRadius: 8))
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
             }
-
             Spacer()
-
-            Text("\(companionManager.selectedMode.title) selected\n\(companionManager.selectedMode.shortcut) to start")
-                .font(.system(size: 10, weight: .medium))
-                .foregroundColor(DS.Colors.textTertiary)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.top, 8)
-        }
-        .padding(.horizontal, 14)
-        .padding(.top, 24)
-        .padding(.bottom, 18)
-        .frame(width: sidebarWidth)
-        .frame(maxHeight: .infinity)
-        .background(DS.Colors.surface1)
-    }
-
-    private func sidebarButton(_ section: SettingsSection) -> some View {
-        Button {
-            selectedSection = section
-        } label: {
-            HStack(spacing: 9) {
-                Image(systemName: section.systemImage)
+            HStack {
+                Text(companionManager.voiceProvider.title)
                     .font(.system(size: 12, weight: .medium))
-                    .foregroundColor(selectedSection == section ? DS.Colors.textPrimary : DS.Colors.textTertiary)
-                    .frame(width: 16)
-
-                Text(section.title)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundColor(selectedSection == section ? DS.Colors.textPrimary : DS.Colors.textSecondary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-
-                Spacer(minLength: 0)
+                    .foregroundStyle(DS.Colors.textSecondary)
+                Spacer()
+                ShortcutKeys(shortcut: "Ctrl+Option")
             }
-            .padding(.horizontal, 9)
-            .padding(.vertical, 7)
-            .background(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .fill(selectedSection == section ? Color.white.opacity(0.075) : Color.clear)
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .padding(8)
         }
-        .buttonStyle(.plain)
-        .pointerCursor()
-    }
-
-    private var header: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Text(selectedSection.title)
-                .font(.system(size: 20, weight: .semibold))
-                .foregroundColor(DS.Colors.textPrimary)
-                .lineLimit(1)
-
-            Text(selectedSection.subtitle)
-                .font(.system(size: 12))
-                .foregroundColor(DS.Colors.textTertiary)
-                .fixedSize(horizontal: false, vertical: true)
-        }
+        .padding(.horizontal, 12)
+        .padding(.top, 38)
+        .padding(.bottom, 14)
+        .frame(width: 186)
+        .background(DS.Colors.surface1)
     }
 
     @ViewBuilder
     private var selectedContent: some View {
-        switch selectedSection {
+        switch navigation.section {
         case .models:
-            voiceSection
-        case .connections:
-            connectionsSection
-        case .privacy:
-            privacySection
-        case .permissions:
-            permissionsSection
-        case .advanced:
-            advancedSection
-        }
-    }
-
-    private var voiceSection: some View {
-        VStack(alignment: .leading, spacing: 14) {
             ProviderSetupView(companionManager: companionManager)
-
-            ProviderKeyCard(
-                title: "Elorian key · Learn from a video",
-                detail: "Works with either mode. Tutorial videos you choose go to Elorian, which turns them into step-by-step tours. When TipTour can't find a step's target locally and Remote Screenshots is on, a screenshot goes to Elorian to point at it. Uploaded videos are deleted after each build.",
-                keyName: KeychainStore.elorianAPIKeyName,
-                onKeyChanged: { companionManager.tutorialTourController.refresh() }
-            )
-        }
-    }
-
-    private var connectionsSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        case .actions:
             settingsRow(
-                title: "CUA Driver",
-                subtitle: companionManager.isCuaActionDriverEnabled
-                    ? "Desktop clicking, typing, launching, and shortcuts are enabled."
-                    : "TipTour can observe and plan, but desktop actions are blocked.",
+                title: "Allow desktop actions",
+                subtitle: "Let TipTour click, type, open apps and use shortcuts.",
                 systemImage: "cursorarrow.motionlines",
                 isOn: Binding(
                     get: { companionManager.isCuaActionDriverEnabled },
                     set: { companionManager.setCuaActionDriverEnabled($0) }
                 )
             )
-
-        }
-    }
-
-    private var privacySection: some View {
-        VStack(alignment: .leading, spacing: 10) {
+            settingsRow(
+                title: "Auto-click",
+                subtitle: "Turn off to have TipTour point while you click.",
+                systemImage: "hand.tap",
+                isOn: Binding(
+                    get: { companionManager.isAutopilotEnabled },
+                    set: { companionManager.setAutopilotEnabled($0) }
+                )
+            )
+            .disabled(!companionManager.isCuaActionDriverEnabled)
+        case .privacy:
             settingsRow(
                 title: "Remote Screenshots",
-                subtitle: companionManager.isScreenshotStreamingEnabled
-                    ? "Gemini can receive screen context when you ask for help."
-                    : "Remote visual context is off; local grounding can still run.",
-                systemImage: companionManager.isScreenshotStreamingEnabled ? "eye" : "eye.slash",
+                subtitle: "Send screenshots to the selected voice provider during a session.",
+                systemImage: "eye",
                 isOn: Binding(
                     get: { companionManager.isScreenshotStreamingEnabled },
                     set: { companionManager.setScreenshotStreamingEnabled($0) }
                 )
             )
-
             settingsRow(
                 title: "Accurate Grounding",
-                subtitle: companionManager.isAccurateGroundingEnabled
-                    ? "Local YOLO/OCR targets improve grounding before LLM coordinates."
-                    : "Use AX/DOM and standard local resolvers.",
+                subtitle: "Use local image and text recognition to find controls.",
                 systemImage: "scope",
                 isOn: Binding(
                     get: { companionManager.isAccurateGroundingEnabled },
                     set: { companionManager.setAccurateGroundingEnabled($0) }
                 )
             )
-
-            note("Screenshots only controls remote visual context. TipTour still uses local screen understanding for grounding and safety when enabled.")
-        }
-    }
-
-    private var permissionsSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            if companionManager.selectedMode == .gemini {
-            permissionRow(
-                title: "Microphone",
-                subtitle: "Required for voice input.",
-                systemImage: "mic",
-                isGranted: companionManager.hasMicrophonePermission
-            ) {
-                let status = AVCaptureDevice.authorizationStatus(for: .audio)
-                if status == .notDetermined {
-                    AVCaptureDevice.requestAccess(for: .audio) { _ in }
-                } else if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") {
-                    NSWorkspace.shared.open(url)
-                }
-            }
-
-            }
-
-            permissionRow(
-                title: "Accessibility",
-                subtitle: "Required to read app UI and drive desktop actions.",
-                systemImage: "hand.raised",
-                isGranted: companionManager.hasAccessibilityPermission
-            ) {
-                WindowPositionManager.requestAccessibilityPermission()
-            }
-
-            permissionRow(
-                title: "Screen Recording",
-                subtitle: "Required to capture screen context.",
-                systemImage: "rectangle.dashed.badge.record",
-                isGranted: companionManager.hasScreenRecordingPermission
-            ) {
-                WindowPositionManager.requestScreenRecordingPermission()
-            }
-
-            if companionManager.hasScreenRecordingPermission {
-                permissionRow(
-                    title: "Screen Content",
-                    subtitle: "Lets TipTour read the screen without choosing a window each time.",
-                    systemImage: "eye",
-                    isGranted: companionManager.hasScreenContentPermission
-                ) {
-                    companionManager.requestScreenContentPermission()
-                }
-            }
+        case .permissions:
+            PermissionRows(companionManager: companionManager)
+        case .advanced:
+            advancedSection
         }
     }
 
     private var advancedSection: some View {
         VStack(alignment: .leading, spacing: 10) {
             settingsRow(
+                title: "Business Hand",
+                subtitle: "Use a hand to point at controls.",
+                systemImage: "hand.point.up.left.fill",
+                isOn: Binding(
+                    get: { companionManager.isBusinessHandModeEnabled },
+                    set: { companionManager.setBusinessHandModeEnabled($0) }
+                )
+            )
+
+            settingsRow(
                 title: "Neko Mode",
-                subtitle: "Use the pixel-art cursor instead of the standard pointer.",
+                subtitle: "Use a pixel-art cat to point at controls.",
                 systemImage: "cat.fill",
                 isOn: Binding(
                     get: { companionManager.isNekoModeEnabled },
@@ -272,8 +202,7 @@ struct TipTourSettingsView: View {
                     systemImage: "arrow.up.right"
                 )
             }
-            .buttonStyle(.plain)
-            .pointerCursor()
+            .buttonStyle(PanelRowStyle())
             #endif
         }
     }
@@ -289,66 +218,22 @@ struct TipTourSettingsView: View {
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundColor(DS.Colors.textSecondary)
+                    .font(.system(size: 13, weight: .semibold))
                 Text(subtitle)
-                    .font(.system(size: 11))
-                    .foregroundColor(DS.Colors.textTertiary)
+                    .font(.system(size: 12))
+                    .foregroundColor(DS.Colors.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
             Spacer(minLength: 12)
 
-            Toggle("", isOn: isOn)
+            Toggle(title, isOn: isOn)
                 .toggleStyle(.switch)
                 .labelsHidden()
                 .tint(DS.Colors.accent)
-                .scaleEffect(0.82)
-        }
-        .padding(.vertical, 8)
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private func permissionRow(
-        title: String,
-        subtitle: String,
-        systemImage: String,
-        isGranted: Bool,
-        action: @escaping () -> Void
-    ) -> some View {
-        HStack(alignment: .center, spacing: 12) {
-            rowIcon(systemImage)
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundColor(DS.Colors.textSecondary)
-                Text(subtitle)
-                    .font(.system(size: 11))
-                    .foregroundColor(DS.Colors.textTertiary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-
-            Spacer(minLength: 12)
-
-            if isGranted {
-                HStack(spacing: 5) {
-                    Circle()
-                        .fill(DS.Colors.success)
-                        .frame(width: 6, height: 6)
-                    Text("Granted")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundColor(DS.Colors.success)
-                }
-            } else {
-                Button("Grant", action: action)
-                    .font(.system(size: 11, weight: .semibold))
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .tint(DS.Colors.accent)
-            }
+                .controlSize(.small)
+                .pointerCursor()
         }
         .padding(.vertical, 8)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -364,11 +249,10 @@ struct TipTourSettingsView: View {
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundColor(DS.Colors.textSecondary)
+                    .font(.system(size: 13, weight: .semibold))
                 Text(subtitle)
-                    .font(.system(size: 11))
-                    .foregroundColor(DS.Colors.textTertiary)
+                    .font(.system(size: 12))
+                    .foregroundColor(DS.Colors.textSecondary)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -382,101 +266,76 @@ struct TipTourSettingsView: View {
     private func rowIcon(_ systemImage: String) -> some View {
         Image(systemName: systemImage)
             .font(.system(size: 13, weight: .medium))
-            .foregroundColor(DS.Colors.textTertiary)
+            .foregroundColor(DS.Colors.textSecondary)
             .frame(width: 22)
     }
+}
 
-    private func note(_ text: String) -> some View {
-        Text(text)
-            .font(.system(size: 11))
-            .foregroundColor(DS.Colors.textTertiary)
-            .fixedSize(horizontal: false, vertical: true)
-            .padding(.top, 4)
+struct PermissionRows: View {
+    @ObservedObject var companionManager: CompanionManager
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            permission("Accessibility", icon: "hand.raised", reason: "Read controls and perform actions.",
+                       isGranted: companionManager.hasAccessibilityPermission) {
+                WindowPositionManager.requestAccessibilityPermission()
+            }
+            if !companionManager.hasAccessibilityPermission {
+                Button("Show TipTour in Finder…") {
+                    WindowPositionManager.revealAppInFinder()
+                    WindowPositionManager.openAccessibilitySettings()
+                }
+                .buttonStyle(.link)
+                .font(.system(size: 12))
+                .padding(.leading, 28)
+                .pointerCursor()
+            }
+
+            permission("Screen Recording", icon: "macwindow",
+                       reason: companionManager.hasScreenRecordingPermission
+                           ? "Find controls on your screen."
+                           : "Find controls on your screen. Reopen TipTour after granting access.",
+                       isGranted: companionManager.hasScreenRecordingPermission) {
+                WindowPositionManager.requestScreenRecordingPermission()
+            }
+            if companionManager.hasScreenRecordingPermission {
+                permission("Screen Content", icon: "eye", reason: "Read the screen without picking a window each time.",
+                           isGranted: companionManager.hasScreenContentPermission) {
+                    companionManager.requestScreenContentPermission()
+                }
+            }
+            permission("Microphone", icon: "mic", reason: "Talk with Control + Option.",
+                       isGranted: companionManager.hasMicrophonePermission) {
+                if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
+                    Task { await AVCaptureDevice.requestAccess(for: .audio) }
+                } else if let settingsURL = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") {
+                    NSWorkspace.shared.open(settingsURL)
+                }
+            }
+        }
+    }
+
+    private func permission(_ title: String, icon: String, reason: String, isGranted: Bool,
+                            action: @escaping () -> Void) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: icon).frame(width: 18, height: 18).foregroundStyle(DS.Colors.textSecondary)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title).font(.system(size: 13, weight: .semibold))
+                Text(reason)
+                    .font(.system(size: 12))
+                    .foregroundStyle(DS.Colors.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             .frame(maxWidth: .infinity, alignment: .leading)
-    }
-}
-
-private enum SettingsSection: String, CaseIterable, Identifiable {
-    case models
-    case connections
-    case privacy
-    case permissions
-    case advanced
-
-    var id: String { rawValue }
-
-    var title: String {
-        switch self {
-        case .models: return "Models"
-        case .connections: return "Desktop actions"
-        case .privacy: return "Privacy"
-        case .permissions: return "Permissions"
-        case .advanced: return "Advanced"
+            if isGranted {
+                Image(systemName: "checkmark.circle.fill")
+                    .foregroundStyle(DS.Colors.success)
+                    .accessibilityLabel("\(title) granted")
+            } else {
+                Button("Allow", action: action)
+                    .pointerCursor()
+                    .accessibilityLabel("Allow \(title)")
+            }
         }
-    }
-
-    var subtitle: String {
-        switch self {
-        case .models:
-            return "Choose your mode and add its API key. JEV is the default."
-        case .connections:
-            return "Local harnesses and desktop action integrations."
-        case .privacy:
-            return "Control what can leave the Mac and how local grounding runs."
-        case .permissions:
-            return "macOS access TipTour needs to hear, see, and act."
-        case .advanced:
-            return "Experimental visuals and development controls."
-        }
-    }
-
-    var systemImage: String {
-        switch self {
-        case .models: return "waveform.badge.mic"
-        case .connections: return "point.3.connected.trianglepath.dotted"
-        case .privacy: return "lock.shield"
-        case .permissions: return "checkmark.shield"
-        case .advanced: return "slider.horizontal.3"
-        }
-    }
-}
-
-private struct SettingsPointerMark: Shape {
-    func path(in rect: CGRect) -> Path {
-        let scale = min(rect.width, rect.height) / 24
-        let originX = rect.midX - 12 * scale
-        let originY = rect.midY - 12 * scale
-
-        func point(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
-            CGPoint(x: originX + x * scale, y: originY + y * scale)
-        }
-
-        var path = Path()
-        path.move(to: point(4.037, 4.688))
-        path.addCurve(
-            to: point(4.688, 4.037),
-            control1: point(3.90, 3.90),
-            control2: point(3.90, 3.90)
-        )
-        path.addLine(to: point(20.688, 10.537))
-        path.addCurve(
-            to: point(20.625, 11.484),
-            control1: point(21.42, 10.84),
-            control2: point(21.42, 10.84)
-        )
-        path.addLine(to: point(14.501, 13.064))
-        path.addCurve(
-            to: point(13.063, 14.499),
-            control1: point(13.43, 13.34),
-            control2: point(13.43, 13.34)
-        )
-        path.addLine(to: point(11.484, 20.625))
-        path.addCurve(
-            to: point(10.537, 20.688),
-            control1: point(11.17, 21.42),
-            control2: point(11.17, 21.42)
-        )
-        path.closeSubpath()
-        return path
     }
 }

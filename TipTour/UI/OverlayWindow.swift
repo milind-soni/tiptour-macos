@@ -332,6 +332,14 @@ struct BlueCursorView: View {
     /// and animated to 0.0 over ~0.3s after landing for a smooth dissolve.
     @State private var flightTrailOpacity: Double = 0.0
 
+    /// Business Hand mode: the hand's size during flights and while
+    /// pointing (1.0 = full size). Following the cursor uses a fixed
+    /// smaller scale instead.
+    @State private var businessHandScale: CGFloat = BusinessHandCursorView.followingCursorScale
+
+    /// The small hand sits below-right of the cursor and points up-left at it.
+    private let businessHandFollowingRotationDegrees: Double = -54
+
     private let fullWelcomeMessage = "hey! i'm tiptour"
 
     private let navigationPointerPhrases = [
@@ -355,16 +363,6 @@ struct BlueCursorView: View {
                     : [],
                 committedContext: companionManager.lastFocusHighlightContext
             )
-
-            if companionManager.isRadialInputSwitcherVisible,
-               let radialInputSwitcherCenter = companionManager.radialInputSwitcherCenter,
-               screenFrame.contains(radialInputSwitcherCenter) {
-                RadialInputSwitcherView(
-                    highlightedOption: companionManager.highlightedRadialInputOption
-                )
-                .position(convertScreenPointToSwiftUICoordinates(radialInputSwitcherCenter))
-                .zIndex(20)
-            }
 
             if companionManager.isDetectionOverlayEnabled
                 && (companionManager.detectionOverlayDisplayFrame == nil
@@ -417,7 +415,7 @@ struct BlueCursorView: View {
                     }
             }
 
-            // Shortcut hint for the mode chosen during setup.
+            // Show the voice shortcut after setup.
             if isCursorOnThisScreen && companionManager.showOnboardingPrompt && !companionManager.onboardingPromptText.isEmpty {
                 Text(companionManager.onboardingPromptText)
                     .font(.system(size: 11, weight: .medium))
@@ -494,16 +492,28 @@ struct BlueCursorView: View {
             }
 
             // Default arrow cursor — shown when idle or while TTS is playing (responding).
-            // All three states (arrow, waveform, spinner) stay in the view tree
-            // permanently and cross-fade via opacity so SwiftUI doesn't remove/re-insert
-            // them (which caused a visible cursor "pop").
-            //
-            // During cursor following: fast spring animation for snappy tracking.
-            // Neko mode swaps the arrow for a pixel-art cat
-            // that picks its own directional sprite from the cursor's
-            // velocity and animates a 2-frame run cycle. Behavior is
-            // unchanged — purely a visual personality toggle.
-            if companionManager.isNekoModeEnabled {
+            if companionManager.isBusinessHandModeEnabled {
+                // Between pointings the small hand floats beside the cursor
+                // and points at it; the flight code owns rotation and scale
+                // everywhere else.
+                BusinessHandCursorView(
+                    fingertipPosition: cursorPosition,
+                    rotationDegrees: buddyNavigationMode == .followingCursor
+                        ? businessHandFollowingRotationDegrees
+                        : triangleRotationDegrees,
+                    scale: buddyNavigationMode == .followingCursor
+                        ? BusinessHandCursorView.followingCursorScale
+                        : businessHandScale,
+                    opacity: buddyIsVisibleOnThisScreen ? cursorOpacity : 0,
+                    isWaitingForAnswer: companionManager.voiceState == .processing
+                )
+                .animation(
+                    buddyNavigationMode == .followingCursor
+                        ? .spring(response: 0.3, dampingFraction: 0.7, blendDuration: 0)
+                        : nil,
+                    value: cursorPosition
+                )
+            } else if companionManager.isNekoModeEnabled {
                 NekoCursorView(
                     position: cursorPosition,
                     opacity: buddyIsVisibleOnThisScreen ? cursorOpacity : 0,
@@ -559,51 +569,6 @@ struct BlueCursorView: View {
                     .animation(nil, value: triangleRotationDegrees)
             }
 
-            // Audio/transcript pill — floats next to the cursor and stays
-            // visible through both listening and responding states, unless
-            // a pointing label bubble is showing.
-            let waveformIsVisible: Bool = {
-                guard buddyIsVisibleOnThisScreen else { return false }
-                if companionManager.detectedElementScreenLocation != nil {
-                    return false
-                }
-                return companionManager.voiceState == .listening
-                    || companionManager.voiceState == .responding
-            }()
-
-            // The pill's intrinsic width varies with transcript text length.
-            // To keep its LEFT edge pinned at a constant offset to the right
-            // of the cursor regardless of width, we content-size the pill
-            // with `.fixedSize()` and place it inside a wider leading-aligned
-            // outer frame. `.position` then anchors the outer frame, while
-            // the pill remains flush against that frame's leading edge — so
-            // its left edge sits a constant distance to the right of the
-            // cursor no matter what the transcript says.
-            let pillOuterFrameWidth: CGFloat = 240
-            let pillLeftEdgeOffsetFromCursorCenter: CGFloat = 30
-            let waveformPosition = CGPoint(
-                x: cursorPosition.x + pillLeftEdgeOffsetFromCursorCenter + pillOuterFrameWidth / 2,
-                y: cursorPosition.y
-            )
-
-            BlueCursorWaveformView(
-                audioPowerLevel: companionManager.currentAudioPowerLevel,
-                transcript: companionManager.lastTranscript
-            )
-                .fixedSize()
-                .frame(width: pillOuterFrameWidth, height: 36, alignment: .leading)
-                .opacity(waveformIsVisible ? cursorOpacity : 0)
-                .position(waveformPosition)
-                .animation(.spring(response: 0.2, dampingFraction: 0.6, blendDuration: 0), value: waveformPosition)
-                .animation(.easeIn(duration: 0.15), value: companionManager.voiceState)
-
-            // Blue spinner — shown while the AI is processing or JEV is choosing an action
-            BlueCursorSpinnerView()
-                .opacity(buddyIsVisibleOnThisScreen && companionManager.voiceState == .processing ? cursorOpacity : 0)
-                .position(cursorPosition)
-                .animation(.spring(response: 0.2, dampingFraction: 0.6, blendDuration: 0), value: cursorPosition)
-                .animation(.easeIn(duration: 0.15), value: companionManager.voiceState)
-
         }
         .frame(width: screenFrame.width, height: screenFrame.height)
         .ignoresSafeArea()
@@ -637,15 +602,6 @@ struct BlueCursorView: View {
             navigationAnimationTimer?.invalidate()
         }
         .onChange(of: companionManager.detectedElementScreenLocation) { newLocation in
-            // A tutorial tour clears the location when the user has done the
-            // step; the held pointer then returns to the cursor.
-            if newLocation == nil,
-               companionManager.isTutorialTourHoldingPointer,
-               buddyNavigationMode == .pointingAtTarget {
-                releaseHeldPointerAndFlyBack()
-                return
-            }
-
             // When a UI element location is detected, navigate the buddy to
             // that position so it points at the element.
             guard let screenLocation = newLocation,
@@ -660,12 +616,6 @@ struct BlueCursorView: View {
             }
 
             startNavigatingToElement(screenLocation: screenLocation)
-        }
-        .onChange(of: companionManager.isTutorialTourHoldingPointer) { _, isHoldingPointer in
-            // The tour ended or was stopped while the pointer was held.
-            if !isHoldingPointer, buddyNavigationMode == .pointingAtTarget {
-                releaseHeldPointerAndFlyBack()
-            }
         }
     }
 
@@ -683,7 +633,8 @@ struct BlueCursorView: View {
             if companionManager.detectedElementScreenLocation != nil {
                 return false
             }
-            return isCursorOnThisScreen
+            return isCursorOnThisScreen && ((showWelcome && !welcomeText.isEmpty)
+                || companionManager.showOnboardingPrompt || companionManager.isFocusHighlightActive)
         case .navigatingToTarget, .pointingAtTarget:
             return true
         }
@@ -790,6 +741,19 @@ struct BlueCursorView: View {
     }
 
     private func navigationBubblePosition() -> CGPoint {
+        // The hand's arm fills the space behind the fingertip, so the
+        // bubble goes just beyond the tip, along the finger.
+        if companionManager.isBusinessHandModeEnabled {
+            let fingerDirection = BusinessHandCursorView.fingerDirection(forRotationDegrees: triangleRotationDegrees)
+            let distanceBeyondFingertip = 26 + max(navigationBubbleSize.width, navigationBubbleSize.height) / 2
+            let halfBubbleWidth = navigationBubbleSize.width / 2
+            let halfBubbleHeight = navigationBubbleSize.height / 2
+            return CGPoint(
+                x: min(max(cursorPosition.x + fingerDirection.dx * distanceBeyondFingertip, halfBubbleWidth + 8), screenFrame.width - halfBubbleWidth - 8),
+                y: min(max(cursorPosition.y + fingerDirection.dy * distanceBeyondFingertip, halfBubbleHeight + 8), screenFrame.height - halfBubbleHeight - 8)
+            )
+        }
+
         let horizontalOffset = bubbleLeftOffsetFromCursor + navigationBubbleSize.width / 2
         let verticalOffset = bubbleTopOffsetFromCursor
 
@@ -821,6 +785,11 @@ struct BlueCursorView: View {
         // moves the mouse enough to cancel the return flight
         let mouseLocation = NSEvent.mouseLocation
         cursorPositionWhenNavigationStarted = convertScreenPointToSwiftUICoordinates(mouseLocation)
+
+        if companionManager.isBusinessHandModeEnabled {
+            startBusinessHandFlightToTarget(targetInSwiftUI: targetInSwiftUI)
+            return
+        }
 
         // Enter navigation mode — stop cursor following
         buddyNavigationMode = .navigatingToTarget
@@ -1141,19 +1110,9 @@ struct BlueCursorView: View {
             ?? "right here!"
 
         streamNavigationBubbleCharacter(phrase: pointerPhrase, characterIndex: 0) {
-            // A tutorial tour keeps pointing until the user does the step.
-            // If the step finished while the pointer was still flying in,
-            // there is nothing left to point at.
-            if self.companionManager.isTutorialTourHoldingPointer {
-                if self.companionManager.detectedElementScreenLocation == nil {
-                    self.releaseHeldPointerAndFlyBack()
-                }
-                return
-            }
             // All characters streamed — hold for 3 seconds, then fly back
             DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) {
                 guard self.buddyNavigationMode == .pointingAtTarget else { return }
-                guard !self.companionManager.isTutorialTourHoldingPointer else { return }
                 self.navigationBubbleOpacity = 0.0
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
                     guard self.buddyNavigationMode == .pointingAtTarget else { return }
@@ -1194,14 +1153,6 @@ struct BlueCursorView: View {
         }
     }
 
-    private func releaseHeldPointerAndFlyBack() {
-        navigationBubbleOpacity = 0.0
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-            guard case .pointingAtTarget = self.buddyNavigationMode else { return }
-            self.startFlyingBackToCursor()
-        }
-    }
-
     /// Flies the buddy back to the current cursor position after pointing is done.
     private func startFlyingBackToCursor() {
         let mouseLocation = NSEvent.mouseLocation
@@ -1217,6 +1168,21 @@ struct BlueCursorView: View {
         buddyNavigationMode = .navigatingToTarget
         isReturningToCursor = true
         isPointerBreathing = false
+
+        // One lazy spin on the way home, shrinking back to cursor size.
+        if companionManager.isBusinessHandModeEnabled {
+            animateBusinessHandDramaticFlight(
+                toFingertip: cursorWithTrackingOffset,
+                landingRotationDegrees: businessHandFollowingRotationDegrees,
+                landingScale: BusinessHandCursorView.followingCursorScale,
+                fullSpinCount: 1,
+                jabsAtLanding: false
+            ) {
+                guard self.buddyNavigationMode == .navigatingToTarget else { return }
+                self.finishNavigationAndResumeFollowing()
+            }
+            return
+        }
 
         if returnDistance < 72 {
             navigationAnimationTimer?.invalidate()
@@ -1291,10 +1257,181 @@ struct BlueCursorView: View {
         isPointerBreathing = false
         triangleRotationDegrees = 0.0
         buddyFlightScale = 1.0
+        businessHandScale = BusinessHandCursorView.followingCursorScale
         navigationBubbleText = ""
         navigationBubbleOpacity = 0.0
         navigationBubbleScale = 1.0
         companionManager.clearDetectedElementLocation()
+    }
+
+    // MARK: - Business Hand Flights
+
+    private func startBusinessHandFlightToTarget(targetInSwiftUI: CGPoint) {
+        // Leaving the cursor: carry over the pose the hand is drawn with
+        // while following, so the flight starts without a jump.
+        if buddyNavigationMode == .followingCursor {
+            triangleRotationDegrees = businessHandFollowingRotationDegrees
+            businessHandScale = BusinessHandCursorView.followingCursorScale
+        }
+
+        let landingRotationDegrees = businessHandLandingRotationDegrees(forTarget: targetInSwiftUI)
+        buddyNavigationMode = .navigatingToTarget
+        isReturningToCursor = false
+        isPointerBreathing = false
+        navigationPointingRotationDegrees = landingRotationDegrees
+
+        animateBusinessHandDramaticFlight(
+            toFingertip: targetInSwiftUI,
+            landingRotationDegrees: landingRotationDegrees,
+            landingScale: 1.0,
+            fullSpinCount: 2,
+            jabsAtLanding: true
+        ) {
+            guard self.buddyNavigationMode == .navigatingToTarget else { return }
+            self.startPointingAtElement()
+        }
+    }
+
+    /// The arm reaches in from the middle of the screen, so the finger
+    /// points away from the center, pulled toward upright. Targets near
+    /// the bottom get an upside-down hand reaching down from above.
+    private func businessHandLandingRotationDegrees(forTarget target: CGPoint) -> Double {
+        let armOrigin = CGPoint(x: screenFrame.width / 2, y: screenFrame.height * 0.55)
+        let distanceFromArmOrigin = hypot(target.x - armOrigin.x, target.y - armOrigin.y)
+        guard distanceFromArmOrigin > 60 else { return 0 }
+        let uprightPull: CGFloat = 0.7
+        let pointingDirection = CGVector(
+            dx: (target.x - armOrigin.x) / distanceFromArmOrigin,
+            dy: (target.y - armOrigin.y) / distanceFromArmOrigin - uprightPull
+        )
+        return BusinessHandCursorView.rotationDegrees(pointingAlong: pointingDirection)
+    }
+
+    /// A big swooping arc with whole spins around the fingertip and a
+    /// mid-air size balloon. With `jabsAtLanding`, the hand stops short of
+    /// the target, then pokes it with a little overshoot.
+    private func animateBusinessHandDramaticFlight(
+        toFingertip destination: CGPoint,
+        landingRotationDegrees: Double,
+        landingScale: CGFloat,
+        fullSpinCount: Int,
+        jabsAtLanding: Bool,
+        onComplete: @escaping () -> Void
+    ) {
+        navigationAnimationTimer?.invalidate()
+
+        let jabPullbackDistance: CGFloat = jabsAtLanding ? 36 : 0
+        let landingFingerDirection = BusinessHandCursorView.fingerDirection(forRotationDegrees: landingRotationDegrees)
+        let flightEndPosition = CGPoint(
+            x: destination.x - landingFingerDirection.dx * jabPullbackDistance,
+            y: destination.y - landingFingerDirection.dy * jabPullbackDistance
+        )
+
+        let startPosition = cursorPosition
+        let startRotationDegrees = triangleRotationDegrees
+        let startScale = businessHandScale
+
+        let deltaX = flightEndPosition.x - startPosition.x
+        let deltaY = flightEndPosition.y - startPosition.y
+        let distance = hypot(deltaX, deltaY)
+        let flightDurationSeconds = min(max(distance / 600.0, 1.3), 2.3)
+
+        let unitDirection = CGVector(
+            dx: distance > 0 ? deltaX / distance : 1,
+            dy: distance > 0 ? deltaY / distance : 0
+        )
+        let normal = CGVector(dx: -unitDirection.dy, dy: unitDirection.dx)
+        let arcDirection: CGFloat = startPosition.x <= flightEndPosition.x ? -1 : 1
+        let swoopHeight = min(max(distance * 0.35, 80), 260) * arcDirection
+        let controlPoint1 = CGPoint(
+            x: startPosition.x + deltaX * 0.25 + normal.dx * swoopHeight,
+            y: startPosition.y + deltaY * 0.25 + normal.dy * swoopHeight
+        )
+        let controlPoint2 = CGPoint(
+            x: startPosition.x + deltaX * 0.8 + normal.dx * swoopHeight * 0.6,
+            y: startPosition.y + deltaY * 0.8 + normal.dy * swoopHeight * 0.6
+        )
+
+        // Spin the same way the arc bends, ending on the landing angle.
+        let spinDirection: Double = arcDirection < 0 ? 1 : -1
+        let totalRotationChangeDegrees = interpolatedAngleDegrees(from: startRotationDegrees, to: landingRotationDegrees, amount: 1)
+            - startRotationDegrees
+            + 360.0 * Double(fullSpinCount) * spinDirection
+
+        let frameInterval: TimeInterval = 1.0 / 60.0
+        let startTime = CACurrentMediaTime()
+
+        navigationAnimationTimer = Timer.scheduledTimer(withTimeInterval: frameInterval, repeats: true) { _ in
+            let elapsedSeconds = CACurrentMediaTime() - startTime
+            let linearProgress = min(1.0, elapsedSeconds / flightDurationSeconds)
+            let easedProgress = linearProgress * linearProgress * linearProgress
+                * (linearProgress * (linearProgress * 6.0 - 15.0) + 10.0)
+            let oneMinusEasedProgress = 1.0 - easedProgress
+
+            self.cursorPosition = CGPoint(
+                x: oneMinusEasedProgress * oneMinusEasedProgress * oneMinusEasedProgress * startPosition.x
+                    + 3.0 * oneMinusEasedProgress * oneMinusEasedProgress * easedProgress * controlPoint1.x
+                    + 3.0 * oneMinusEasedProgress * easedProgress * easedProgress * controlPoint2.x
+                    + easedProgress * easedProgress * easedProgress * flightEndPosition.x,
+                y: oneMinusEasedProgress * oneMinusEasedProgress * oneMinusEasedProgress * startPosition.y
+                    + 3.0 * oneMinusEasedProgress * oneMinusEasedProgress * easedProgress * controlPoint1.y
+                    + 3.0 * oneMinusEasedProgress * easedProgress * easedProgress * controlPoint2.y
+                    + easedProgress * easedProgress * easedProgress * flightEndPosition.y
+            )
+            self.triangleRotationDegrees = startRotationDegrees + totalRotationChangeDegrees * easedProgress
+            let midFlightBalloon = CGFloat(sin(linearProgress * .pi)) * 0.28
+            self.businessHandScale = startScale + (landingScale - startScale) * CGFloat(easedProgress) + midFlightBalloon
+
+            guard linearProgress >= 1.0 else { return }
+            self.navigationAnimationTimer?.invalidate()
+            self.navigationAnimationTimer = nil
+            self.cursorPosition = flightEndPosition
+            self.triangleRotationDegrees = landingRotationDegrees
+            self.businessHandScale = landingScale
+
+            if jabsAtLanding {
+                self.jabBusinessHand(from: flightEndPosition, to: destination, landingScale: landingScale, onComplete: onComplete)
+            } else {
+                onComplete()
+            }
+        }
+    }
+
+    /// The poke: shoot forward past the target, squash a little, settle.
+    private func jabBusinessHand(
+        from pulledBackPosition: CGPoint,
+        to destination: CGPoint,
+        landingScale: CGFloat,
+        onComplete: @escaping () -> Void
+    ) {
+        let jabDurationSeconds = 0.36
+        let frameInterval: TimeInterval = 1.0 / 60.0
+        let startTime = CACurrentMediaTime()
+
+        navigationAnimationTimer = Timer.scheduledTimer(withTimeInterval: frameInterval, repeats: true) { _ in
+            let elapsedSeconds = CACurrentMediaTime() - startTime
+            let jabProgress = min(1.0, elapsedSeconds / jabDurationSeconds)
+            // easeOutBack with a strong overshoot, so the finger lands
+            // slightly inside the target before springing back onto it.
+            let overshootStrength = 2.4
+            let progressMinusOne = jabProgress - 1.0
+            let overshootingProgress = 1.0
+                + (overshootStrength + 1.0) * progressMinusOne * progressMinusOne * progressMinusOne
+                + overshootStrength * progressMinusOne * progressMinusOne
+
+            self.cursorPosition = CGPoint(
+                x: pulledBackPosition.x + (destination.x - pulledBackPosition.x) * overshootingProgress,
+                y: pulledBackPosition.y + (destination.y - pulledBackPosition.y) * overshootingProgress
+            )
+            self.businessHandScale = landingScale * (1.0 - 0.06 * CGFloat(sin(jabProgress * .pi)))
+
+            guard jabProgress >= 1.0 else { return }
+            self.navigationAnimationTimer?.invalidate()
+            self.navigationAnimationTimer = nil
+            self.cursorPosition = destination
+            self.businessHandScale = landingScale
+            onComplete()
+        }
     }
 
     // MARK: - Welcome Animation
@@ -1551,124 +1688,6 @@ struct CursorStreakTrailView: View {
             }
         }
         .blur(radius: postBlurRadius)
-    }
-}
-
-// MARK: - Blue Cursor Waveform
-
-/// Light-blue speech pill that shows a compact audio animation plus
-/// Gemini Live's incremental user transcript.
-private struct BlueCursorWaveformView: View {
-    let audioPowerLevel: CGFloat
-    let transcript: String?
-
-    private var displayTranscript: String {
-        let trimmedTranscript = (transcript ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: "\n", with: " ")
-
-        guard !trimmedTranscript.isEmpty else {
-            return "Listening"
-        }
-
-        let maximumCharacterCount = 34
-        if trimmedTranscript.count <= maximumCharacterCount {
-            return trimmedTranscript
-        }
-        return String(trimmedTranscript.suffix(maximumCharacterCount))
-    }
-
-    var body: some View {
-        HStack(alignment: .center, spacing: 9) {
-            MiniAudioGlyph(audioPowerLevel: audioPowerLevel)
-
-            Text(displayTranscript)
-                .font(.system(size: 13, weight: .semibold, design: .rounded))
-                .foregroundColor(DS.Colors.overlayCursorBlue)
-                .lineLimit(1)
-                .truncationMode(.head)
-                .frame(minWidth: 70, maxWidth: 180, alignment: .leading)
-        }
-        .padding(.leading, 14)
-        .padding(.trailing, 16)
-        .frame(height: 34)
-        .background(
-            Capsule(style: .continuous)
-                .fill(Color(red: 0.90, green: 0.94, blue: 1.0).opacity(0.96))
-        )
-        .overlay(
-            Capsule(style: .continuous)
-                .stroke(DS.Colors.overlayCursorBlue, lineWidth: 1.4)
-        )
-        .shadow(color: DS.Colors.overlayCursorBlue.opacity(0.16), radius: 8, x: 0, y: 3)
-        .animation(.linear(duration: 0.08), value: audioPowerLevel)
-    }
-}
-
-private struct MiniAudioGlyph: View {
-    let audioPowerLevel: CGFloat
-
-    private let barProfile: [CGFloat] = [0.45, 1.0, 0.78]
-    @State private var isPulsing = false
-
-    var body: some View {
-        HStack(alignment: .center, spacing: 3) {
-            ForEach(0..<3, id: \.self) { barIndex in
-                Capsule(style: .continuous)
-                    .fill(DS.Colors.overlayCursorBlue.opacity(barIndex == 0 ? 0.42 : 1.0))
-                    .frame(
-                        width: 3,
-                        height: barHeight(for: barIndex)
-                    )
-            }
-        }
-        .frame(width: 18, height: 18)
-        .onAppear {
-            withAnimation(.easeInOut(duration: 0.48).repeatForever(autoreverses: true)) {
-                isPulsing = true
-            }
-        }
-    }
-
-    private func barHeight(for barIndex: Int) -> CGFloat {
-        let normalizedAudioPowerLevel = max(audioPowerLevel - 0.008, 0)
-        let easedAudioPowerLevel = pow(min(normalizedAudioPowerLevel * 2.85, 1), 0.76)
-        let reactiveHeight = easedAudioPowerLevel * 11 * barProfile[barIndex]
-        let idlePulse = isPulsing
-            ? CGFloat([1.0, 0.15, 0.65][barIndex]) * 1.8
-            : CGFloat([0.15, 1.0, 0.35][barIndex]) * 1.8
-        return 3 + reactiveHeight + idlePulse
-    }
-}
-
-// MARK: - Blue Cursor Spinner
-
-/// A small blue spinning indicator that replaces the triangle cursor
-/// while the AI is processing a voice input.
-private struct BlueCursorSpinnerView: View {
-    @State private var isSpinning = false
-
-    var body: some View {
-        Circle()
-            .trim(from: 0.15, to: 0.85)
-            .stroke(
-                AngularGradient(
-                    colors: [
-                        DS.Colors.overlayCursorBlue.opacity(0.0),
-                        DS.Colors.overlayCursorBlue
-                    ],
-                    center: .center
-                ),
-                style: StrokeStyle(lineWidth: 2.5, lineCap: .round)
-            )
-            .frame(width: 14, height: 14)
-            .rotationEffect(.degrees(isSpinning ? 360 : 0))
-            .shadow(color: DS.Colors.overlayCursorBlue.opacity(0.6), radius: 6, x: 0, y: 0)
-            .onAppear {
-                withAnimation(.linear(duration: 0.8).repeatForever(autoreverses: false)) {
-                    isSpinning = true
-                }
-            }
     }
 }
 

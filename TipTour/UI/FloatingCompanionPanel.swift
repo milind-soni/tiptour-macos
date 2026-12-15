@@ -12,7 +12,6 @@ import SwiftUI
 final class FloatingCompanionPanel<Content: View>: NSPanel {
     private weak var statusBarButton: NSStatusBarButton?
     private var clickOutsideMonitor: Any?
-    private var hostingViewSizeObservation: NSKeyValueObservation?
 
     private let panelWidth: CGFloat
     private let gapBelowStatusItem: CGFloat
@@ -39,12 +38,6 @@ final class FloatingCompanionPanel<Content: View>: NSPanel {
         self.shouldDeferOutsideClickDismissal = shouldDeferOutsideClickDismissal
         self.onClose = onClose
 
-        let companionHostingView = NSHostingView(rootView: content().frame(width: width))
-        companionHostingView.frame = NSRect(x: 0, y: 0, width: width, height: initialHeight)
-        companionHostingView.wantsLayer = true
-        companionHostingView.layer?.backgroundColor = .clear
-        companionHostingView.sizingOptions = [.intrinsicContentSize]
-
         super.init(
             contentRect: NSRect(x: 0, y: 0, width: width, height: initialHeight),
             styleMask: [.borderless, .nonactivatingPanel],
@@ -56,30 +49,35 @@ final class FloatingCompanionPanel<Content: View>: NSPanel {
         level = .floating
         isOpaque = false
         backgroundColor = .clear
-        hasShadow = false
+        hasShadow = true
         hidesOnDeactivate = false
         isExcludedFromWindowsMenu = true
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         isMovableByWindowBackground = false
         titleVisibility = .hidden
         titlebarAppearsTransparent = true
-        contentView = companionHostingView
-
-        hostingViewSizeObservation = companionHostingView.observe(\.fittingSize, options: [.new]) { [weak self] _, _ in
-            DispatchQueue.main.async {
-                guard let self, self.isPresented else { return }
-                self.repositionToStatusItem()
+        // Keep the top edge anchored when setup, errors or saved tours change height.
+        let panelContent = content()
+            .frame(width: width)
+            .fixedSize(horizontal: false, vertical: true)
+            .onGeometryChange(for: CGFloat.self) { geometry in
+                geometry.size.height.rounded(.up)
+            } action: { [weak self] height in
+                guard let self, self.isPresented, self.frame.height != height else { return }
+                self.repositionToStatusItem(height: height)
             }
-        }
+        let companionHostingView = NSHostingView(rootView: panelContent)
+        companionHostingView.sizingOptions = [.intrinsicContentSize]
+        contentView = companionHostingView
     }
 
     override var canBecomeKey: Bool { true }
 
     func showAnchoredToStatusItem() {
+        isPresented = true
         repositionToStatusItem()
         makeKeyAndOrderFront(nil)
         orderFrontRegardless()
-        isPresented = true
         statusBarButton?.isHighlighted = true
         refreshOutsideClickMonitor()
     }
@@ -128,8 +126,8 @@ final class FloatingCompanionPanel<Content: View>: NSPanel {
         }
     }
 
-    private func repositionToStatusItem() {
-        let contentHeight = max(contentView?.fittingSize.height ?? frame.height, 1)
+    private func repositionToStatusItem(height: CGFloat? = nil) {
+        let contentHeight = max(height ?? contentView?.fittingSize.height ?? frame.height, 1)
         let contentSize = NSSize(width: panelWidth, height: contentHeight)
         let origin = anchoredOrigin(for: contentSize)
 

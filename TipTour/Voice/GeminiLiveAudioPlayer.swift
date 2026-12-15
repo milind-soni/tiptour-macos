@@ -56,7 +56,7 @@ final class GeminiLiveAudioPlayer {
     init() {
         guard let format = AVAudioFormat(
             commonFormat: .pcmFormatInt16,
-            sampleRate: GeminiLiveClient.outputSampleRate,
+            sampleRate: LiveVoiceClient.outputSampleRate,
             channels: 1,
             interleaved: true
         ) else {
@@ -164,7 +164,7 @@ final class GeminiLiveAudioPlayer {
         // when audio actually finishes playing. The completion handler
         // runs on a real-time audio thread — keep it cheap and lock-safe.
         pendingBufferLock.withLock { pendingBufferCountStorage += 1 }
-        playerNode.scheduleBuffer(audioBuffer) { [weak self] in
+        playerNode.scheduleBuffer(audioBuffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
             self?.pendingBufferLock.withLock {
                 if let self = self, self.pendingBufferCountStorage > 0 {
                     self.pendingBufferCountStorage -= 1

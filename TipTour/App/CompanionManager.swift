@@ -1,16 +1,6 @@
-//
-//  CompanionManager.swift
-//  TipTour
-//
-//  Central state manager for the Gemini Live voice companion. Owns the
-//  push-to-talk hotkey, screen capture, Gemini Live session, single-action
-//  tool handlers for cursor pointing, and overlay management.
-//
-
 import ApplicationServices
 import AVFoundation
 import Combine
-import CuaDriverCore
 import Foundation
 import PostHog
 import ScreenCaptureKit
@@ -18,6 +8,7 @@ import SwiftUI
 
 enum CompanionVoiceState {
     case idle
+    case starting
     case listening
     case processing
     case responding
@@ -25,43 +16,32 @@ enum CompanionVoiceState {
 
 @MainActor
 final class CompanionManager: ObservableObject {
-    @Published private(set) var selectedMode = TipTourDefaults.selectedMode
-    @Published private(set) var hasSelectedModeKey = false
+    @Published private(set) var voiceProvider = TipTourDefaults.voiceProvider
+    @Published private(set) var speechModel = TipTourDefaults.speechModel
+    @Published private(set) var hasVoiceKey = false
     @Published private(set) var hasCompletedOnboarding = TipTourDefaults.hasCompletedOnboarding
-
-    var hasSelectedModePermissions: Bool {
-        selectedMode.permissionsReady(desktop: hasDesktopPermissions, microphone: hasMicrophonePermission)
-    }
+    @Published private(set) var voiceError: String?
 
     func refreshProviderKeyStatus() {
-        hasSelectedModeKey = !(KeychainStore.get(forKey: selectedMode.keyName) ?? "").isEmpty
+        hasVoiceKey = !(KeychainStore.get(forKey: voiceProvider.keyName) ?? "").isEmpty
+        if !hasVoiceKey, voiceState != .idle { stopVoiceSession() }
     }
 
-    func setSelectedMode(_ mode: TipTourMode) {
-        guard selectedMode != mode else { return }
-        cancelTextCommand()
-        stopVoiceSession()
-        textCommandPanelManager.hide()
-        textCommandActivityText = nil
-        voiceState = .idle
-        selectedMode = mode
-        TipTourDefaults.selectedMode = mode
+    func selectVoiceProvider(_ provider: VoiceProvider) {
+        guard voiceState == .idle else { return }
+        voiceProvider = provider
+        TipTourDefaults.voiceProvider = provider
         refreshProviderKeyStatus()
     }
 
-    func openSelectedMode() {
-        guard hasCompletedOnboarding, hasSelectedModeKey, hasSelectedModePermissions else { return }
-        switch selectedMode {
-        case .jev: presentTextCommandPanel()
-        case .gemini: startVoiceInputFromUserGesture(reason: "menu bar")
-        }
+    func selectSpeechModel(_ model: HexSpeechModel?) {
+        guard voiceState == .idle else { return }
+        speechModel = model
+        TipTourDefaults.speechModel = model
     }
 
     @Published private(set) var voiceState: CompanionVoiceState = .idle
     @Published private(set) var lastTranscript: String?
-    @Published private(set) var textCommandActivityText: String?
-    /// The Jev loop's latest decision, drawn under the Ctrl+K input.
-    @Published private(set) var jevStep: JevStepSnapshot?
     @Published private(set) var currentAudioPowerLevel: CGFloat = 0
     @Published private(set) var hasAccessibilityPermission = false
     @Published private(set) var hasScreenRecordingPermission = false
@@ -77,35 +57,6 @@ final class CompanionManager: ObservableObject {
     @Published var detectedElementDisplayFrame: CGRect?
     /// Custom speech bubble text for the pointing animation.
     @Published var detectedElementBubbleText: String?
-    /// While a tutorial tour waits for the user to do a step, the pointer
-    /// stays on the target instead of flying back after a few seconds.
-    @Published private(set) var isTutorialTourHoldingPointer = false
-
-    /// "Learn from a video": Elorian turns tutorial videos into tours the
-    /// user follows on their own screen. It is not a mode, so it works
-    /// alongside JEV or Gemini and only needs desktop permissions.
-    lazy var tutorialTourController = TutorialTourController(
-        pointerControls: TutorialTourPointerControls(
-            showOverlayIfNeeded: { [weak self] in
-                self?.showOverlayForTutorialTour()
-            },
-            pointAtScreenLocation: { [weak self] globalScreenPoint, displayFrame, bubbleText in
-                self?.detectedElementScreenLocation = globalScreenPoint
-                self?.detectedElementDisplayFrame = displayFrame
-                self?.detectedElementBubbleText = bubbleText
-            },
-            clearPointer: { [weak self] in
-                self?.clearDetectedElementLocation()
-            },
-            setPointerHeldOnTarget: { [weak self] isPointerHeldOnTarget in
-                self?.isTutorialTourHoldingPointer = isPointerHeldOnTarget
-            },
-            areRemoteScreenshotsAllowed: { [weak self] in
-                self?.isScreenshotStreamingEnabled ?? false
-            }
-        )
-    )
-
     /// Debug-only visual overlay for the restored native CoreML/Vision
     /// detector. This is deliberately not sent to Gemini yet.
     @Published var isAccurateGroundingEnabled: Bool = TipTourDefaults.isAccurateGroundingEnabled
@@ -125,28 +76,20 @@ final class CompanionManager: ObservableObject {
     @Published private(set) var isFocusHighlightActive: Bool = false
     @Published private(set) var focusHighlightGlobalPoints: [CGPoint] = []
     @Published private(set) var lastFocusHighlightContext: FocusHighlightContext?
-    @Published private(set) var isRadialInputSwitcherVisible = false
-    @Published private(set) var radialInputSwitcherCenter: CGPoint?
-    @Published private(set) var highlightedRadialInputOption: RadialInputOption?
     private var currentFocusHighlightWindowContext: FocusHighlightWindowContext?
     private var lastHoverWindowContext: FocusHighlightWindowContext?
     private var lastHoverWindowContextDate: Date?
     private var lastHoverTextSelectionContext: FocusHighlightTextSelectionContext?
 
     let globalPushToTalkShortcutMonitor = GlobalPushToTalkShortcutMonitor()
-    let globalTextCommandShortcutMonitor = GlobalTextCommandShortcutMonitor()
-    let globalRadialInputShortcutMonitor = GlobalRadialInputShortcutMonitor()
     let globalHighlightShortcutMonitor = GlobalHighlightShortcutMonitor()
     let overlayWindowManager = OverlayWindowManager()
 
     private var shortcutTransitionCancellable: AnyCancellable?
-    private var textCommandShortcutCancellable: AnyCancellable?
-    private var radialInputShortcutCancellable: AnyCancellable?
     private var highlightTransitionCancellable: AnyCancellable?
     private var accessibilityCheckTimer: Timer?
     private var voiceAudioPowerCancellable: AnyCancellable?
     private var voiceModelSpeakingCancellable: AnyCancellable?
-    private lazy var textCommandPanelManager = TextCommandPanelManager(companionManager: self)
     private var detectionOverlayTask: Task<Void, Never>?
     private var postActionDetectionRefreshTask: Task<Void, Never>?
     private var detectionOverlayScreenMonitorTask: Task<Void, Never>?
@@ -163,13 +106,8 @@ final class CompanionManager: ObservableObject {
     }
 
     private var voiceStartTask: Task<Void, Never>?
-    private var textCommandTask: Task<Void, Never>?
-    private var textCommandRunID: UUID?
-    @Published private(set) var textCommandFocusRequest = UUID()
-    @Published private(set) var isTextCommandRunning = false
-
     private var shouldRunNativeDetection: Bool {
-        isAccurateGroundingEnabled || isDetectionOverlayEnabled || isTextCommandRunning
+        isAccurateGroundingEnabled || isDetectionOverlayEnabled
     }
 
     private lazy var engineFacade = TipTourEngine(
@@ -196,7 +134,7 @@ final class CompanionManager: ObservableObject {
                 ?? NSWorkspace.shared.frontmostApplication
         },
         latestScreenCaptureProvider: { [weak self] in
-            self?._voiceBackend?.latestCapture
+            self?.voiceBackend?.latestCapture
         },
         refreshLocalPerception: { [weak self] reason in
             await self?.refreshNativeDetectionOverlay(reason: reason)
@@ -206,20 +144,11 @@ final class CompanionManager: ObservableObject {
         },
         startWorkflowPlan: { [weak self] plan in
             self?.startWorkflowPlan(plan)
-        },
-        activityReporter: { [weak self] activityText in
-            self?.reportHarnessActivity(activityText)
         }
     )
 
     var tipTourEngine: TipTourEngine {
         engineFacade
-    }
-
-    func reportHarnessActivity(_ activityText: String) {
-        guard isTextCommandRunning else { return }
-        textCommandActivityText = activityText
-        lastTranscript = activityText
     }
 
     var hasDesktopPermissions: Bool {
@@ -232,68 +161,80 @@ final class CompanionManager: ObservableObject {
         hasAccessibilityPermission && hasScreenRecordingPermission && hasMicrophonePermission && hasScreenContentPermission
     }
 
-    /// Backing storage for the active voice session. Built lazily on first
-    /// access via `voiceBackend`. Single backend now — Gemini Live.
-    private var _voiceBackend: GeminiLiveSession?
+    private var voiceBackend: LiveVoiceSession?
+    private let voicePanel = VoicePanelManager()
+    private var recording: HexVoiceRecording?
+    private var recordingMeter: Task<Void, Never>?
+    private var replyTimeout: Task<Void, Never>?
+    private var voiceSessionID: UUID?
 
-    /// The active voice session. Constructs the Gemini Live session on
-    /// first access and wires all the tool / transcript callbacks once.
-    var voiceBackend: GeminiLiveSession {
-        if let existing = _voiceBackend { return existing }
-        let backend = GeminiLiveSession(
-            systemPrompt: Self.companionVoiceResponseSystemPrompt
-        )
+    private func makeBackend() -> LiveVoiceSession {
+        let backend = LiveVoiceSession(provider: voiceProvider, systemPrompt: Self.companionVoiceResponseSystemPrompt)
         backend.setScreenshotStreamingEnabled(isScreenshotStreamingEnabled)
         wireCallbacks(on: backend)
-        _voiceBackend = backend
+        voiceBackend = backend
         rebindVoiceBackendPublishers(backend)
         return backend
     }
 
     /// Hook all tool / transcript / error callbacks.
-    private func wireCallbacks(on backend: GeminiLiveSession) {
-        backend.onPointAtElement = { [weak self] id, label, box2DNormalized, screenshotJPEG in
-            await self?.handleToolPointAtElement(
-                id: id,
-                label: label,
-                box2DNormalized: box2DNormalized,
-                screenshotJPEG: screenshotJPEG
-            ) ?? ["ok": false]
-        }
+    private func wireCallbacks(on backend: LiveVoiceSession) {
         backend.onSubmitWorkflowPlan = { [weak self] id, goal, app, steps in
             await self?.handleToolSubmitWorkflowPlan(id: id, goal: goal, app: app, steps: steps) ?? ["ok": false]
         }
         backend.onCreateNote = { [weak self] id, title, body in
             await self?.handleToolCreateNote(id: id, title: title, body: body) ?? ["ok": false]
         }
+        backend.onListening = { [weak self] in
+            self?.voiceState = .listening
+            self?.prepareVoiceContext()
+        }
+        backend.onSpeechStarted = { [weak self] in
+            self?.beginUtterance()
+            self?.voiceState = .listening
+        }
+        backend.onProcessing = { [weak self] in self?.voiceState = .processing }
         backend.onInputTranscriptUpdate = { [weak self] fullInputTranscript in
-            guard let self else { return }
-            self.lastTranscript = fullInputTranscript
-            let isNewUtterance = fullInputTranscript.trimmingCharacters(in: .whitespacesAndNewlines).count > 0
-                && self.previousInputTranscriptLength == 0
-            if isNewUtterance {
-                self.handledToolCallIDsThisUtterance.removeAll()
-                self.acceptedToolCallIDThisUtterance = nil
-                Task { [weak self] in
-                    guard let self else { return }
-                    if !(await self.sendLatestFocusHighlightContextToGeminiIfPossible()) {
-                        self.sendLatestHoverWindowContextToGeminiIfPossible()
-                    }
-                }
+            guard let self, !fullInputTranscript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+            if self.previousInputTranscriptLength == 0, self.voiceProvider == .gemini, self.speechModel == nil {
+                self.beginUtterance()
             }
+            self.lastTranscript = fullInputTranscript
             self.previousInputTranscriptLength = fullInputTranscript.count
         }
         backend.onTurnComplete = { [weak self] in
-            self?.previousInputTranscriptLength = 0
-            self?.lastTranscript = nil
+            guard let self else { return }
+            if self.speechModel != nil {
+                self.endVoiceSession(cancelWorkflow: false)
+            } else {
+                self.previousInputTranscriptLength = 0
+                self.lastTranscript = nil
+                self.voiceState = .listening
+            }
         }
-        backend.onError = { error in
-            print("[VoiceBackend] Error: \(error.localizedDescription)")
+        backend.onInterrupted = { [weak self] in
+            self?.voiceState = self?.speechModel == nil ? .listening : .processing
+        }
+        backend.onError = { [weak self, weak backend] error in
+            guard let self, let backend, self.voiceBackend === backend else { return }
+            self.showVoiceError(error)
+        }
+    }
+
+    private func beginUtterance() {
+        handledToolCallIDsThisUtterance.removeAll()
+        acceptedToolCallIDThisUtterance = nil
+        guard speechModel == nil else { return }
+        Task { [weak self, weak backend = voiceBackend] in
+            guard let self, let backend, self.voiceBackend === backend else { return }
+            if !(await self.sendLatestFocusHighlightContextIfPossible()) {
+                self.sendLatestHoverWindowContextIfPossible()
+            }
         }
     }
 
     /// Subscribe to the backend's audio-power and model-speaking publishers.
-    private func rebindVoiceBackendPublishers(_ backend: GeminiLiveSession) {
+    private func rebindVoiceBackendPublishers(_ backend: LiveVoiceSession) {
         voiceAudioPowerCancellable = backend.$currentAudioPowerLevel
             .receive(on: DispatchQueue.main)
             .sink { [weak self] powerLevel in
@@ -302,8 +243,8 @@ final class CompanionManager: ObservableObject {
         voiceModelSpeakingCancellable = backend.$isModelSpeaking
             .receive(on: DispatchQueue.main)
             .sink { [weak self] isSpeaking in
-                guard let self = self, self.voiceBackend.isActive else { return }
-                self.voiceState = isSpeaking ? .responding : .listening
+                guard let self, self.voiceBackend?.isActive == true, isSpeaking else { return }
+                self.voiceState = .responding
             }
     }
 
@@ -578,7 +519,7 @@ final class CompanionManager: ObservableObject {
         if let acceptedToolCallIDThisUtterance {
             print("[Tool] ⏭️  rejecting \(toolName) id=\(id) — already accepted tool id=\(acceptedToolCallIDThisUtterance) for this utterance")
             handledToolCallIDsThisUtterance.insert(id)
-            voiceBackend.invalidateScreenshotHashCache()
+            voiceBackend?.invalidateScreenshotHashCache()
             return [
                 "ok": false,
                 "reason": "tool_already_handled_this_utterance",
@@ -591,28 +532,6 @@ final class CompanionManager: ObservableObject {
         return nil
     }
 
-    /// Legacy tool handler. The tool is no longer declared in Gemini's
-    /// setup; keep this reject path for old/resumed sessions.
-    @MainActor
-    private func handleToolPointAtElement(
-        id: String,
-        label: String,
-        box2DNormalized: [Int]?,
-        screenshotJPEG: Data?
-    ) async -> [String: Any] {
-        handledToolCallIDsThisUtterance.insert(id)
-        voiceBackend.invalidateScreenshotHashCache()
-        print("[Tool] ⏭️  point_at_element disabled — rejected \"\(label)\"")
-        return [
-            "ok": false,
-            "reason": "point_at_element_disabled",
-            "message": "point_at_element is disabled. Use submit_workflow_plan for computer actions, or answer conversationally for visual explanations."
-        ]
-    }
-
-    /// Handle the `submit_workflow_plan` tool call. Gemini produces the
-    /// plan itself via its own vision + reasoning; this just converts the
-    /// raw tool args into a WorkflowPlan and kicks off the runner.
     @MainActor
     private func handleToolSubmitWorkflowPlan(id: String, goal: String, app: String, steps: [[String: Any]]) async -> [String: Any] {
         let traceID = TipTourActionTrace.makeID(source: "voice")
@@ -681,7 +600,7 @@ final class CompanionManager: ObservableObject {
 
         print("[Tool] 🔧 submit_workflow_plan(goal=\"\(goal)\", app=\"\(app)\", \(steps.count) steps)")
 
-        let captureForBoxConversion = voiceBackend.latestCapture
+        let captureForBoxConversion = voiceBackend?.latestCapture
         let parsedStepsBeforeNormalization: [WorkflowStep] = steps.enumerated().map { index, raw in
             let label = raw["label"] as? String
             let hint = raw["hint"] as? String ?? ""
@@ -749,9 +668,11 @@ final class CompanionManager: ObservableObject {
             return ["ok": false, "reason": "empty_steps"]
         }
 
-        guard isAutopilotEnabled else {
+        guard isCuaActionDriverEnabled else { return ["ok": false, "reason": "desktop_actions_disabled"] }
+        let canGuide = normalizedSteps.first.map { [.click, .doubleClick, .rightClick].contains($0.type) } ?? false
+        guard isAutopilotEnabled || canGuide else {
             print("[Tool] ✗ submit_workflow_plan — Autopilot off")
-            voiceBackend.invalidateScreenshotHashCache()
+            voiceBackend?.invalidateScreenshotHashCache()
             PipelineLogStore.shared.record(
                 category: "voice_tool",
                 name: "submit_workflow_plan",
@@ -799,10 +720,11 @@ final class CompanionManager: ObservableObject {
         )
         startWorkflowPlan(plan)
 
-        voiceBackend.suppressScreenshotsUntilUserSpeaks()
+        voiceBackend?.suppressScreenshotsUntilUserSpeaks()
 
         return [
             "ok": true,
+            "point_only": !isAutopilotEnabled,
             "accepted_steps": stepLabels.count,
             "ignored_steps": max(0, normalizedSteps.count - parsedSteps.count)
         ]
@@ -844,6 +766,9 @@ final class CompanionManager: ObservableObject {
             return rejection
         }
 
+        guard isAutopilotEnabled, isCuaActionDriverEnabled else {
+            return ["ok": false, "reason": "desktop_actions_disabled"]
+        }
         guard !trimmedBody.isEmpty else {
             return [
                 "ok": false,
@@ -852,11 +777,15 @@ final class CompanionManager: ObservableObject {
             ]
         }
 
-        voiceBackend.suppressScreenshotsUntilUserSpeaks()
+        voiceBackend?.suppressScreenshotsUntilUserSpeaks()
 
         do {
             try await ActionExecutor.shared.openApplication(named: "Notes")
-            let notesApp = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.Notes").first
+            try Task.checkCancellation()
+            guard isAutopilotEnabled,
+                  let notesApp = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.Notes").first else {
+                throw ActionExecutorError.targetAppUnavailable
+            }
             try await ActionExecutor.shared.pressKeyboardShortcut("Cmd+N", activatingTargetApp: notesApp)
             try await Task.sleep(nanoseconds: 350_000_000)
             let noteText: String
@@ -866,6 +795,7 @@ final class CompanionManager: ObservableObject {
             } else {
                 noteText = trimmedBody
             }
+            guard isAutopilotEnabled else { throw CancellationError() }
             try await ActionExecutor.shared.typeText(noteText, activatingTargetApp: notesApp)
             PipelineLogStore.shared.record(
                 category: "voice_tool",
@@ -934,6 +864,22 @@ final class CompanionManager: ObservableObject {
     func setNekoModeEnabled(_ enabled: Bool) {
         isNekoModeEnabled = enabled
         TipTourDefaults.isNekoModeEnabled = enabled
+        if enabled, isBusinessHandModeEnabled {
+            setBusinessHandModeEnabled(false)
+        }
+    }
+
+    /// Business Hand mode: a hand in a suit sleeve replaces the blue arrow.
+    /// It spins and floats to targets and jabs them with its fingertip.
+    /// Only one cursor costume at a time, so it and Neko switch each other off.
+    @Published var isBusinessHandModeEnabled: Bool = TipTourDefaults.isBusinessHandModeEnabled
+
+    func setBusinessHandModeEnabled(_ enabled: Bool) {
+        isBusinessHandModeEnabled = enabled
+        TipTourDefaults.isBusinessHandModeEnabled = enabled
+        if enabled, isNekoModeEnabled {
+            setNekoModeEnabled(false)
+        }
     }
 
     /// Autopilot mode: when enabled, TipTour CLICKS the resolved
@@ -953,36 +899,35 @@ final class CompanionManager: ObservableObject {
     @Published var isAutopilotEnabled: Bool = TipTourDefaults.isAutopilotEnabled
 
     func setAutopilotEnabled(_ enabled: Bool) {
+        if !enabled { WorkflowRunner.shared.stop() }
         isAutopilotEnabled = enabled
         TipTourDefaults.isAutopilotEnabled = enabled
     }
 
     func setCuaActionDriverEnabled(_ enabled: Bool) {
+        if !enabled { WorkflowRunner.shared.stop() }
         isCuaActionDriverEnabled = enabled
         TipTourDefaults.isCuaActionDriverEnabled = enabled
     }
 
-    /// Privacy mode for Gemini Live visual context. When enabled, TipTour
-    /// sends screen JPEGs to Gemini. When disabled, Gemini still hears the
-    /// user and can call tools, but it does not receive screenshots.
     @Published var isScreenshotStreamingEnabled: Bool = TipTourDefaults.isScreenshotStreamingEnabled
 
     func setScreenshotStreamingEnabled(_ enabled: Bool) {
         isScreenshotStreamingEnabled = enabled
         TipTourDefaults.isScreenshotStreamingEnabled = enabled
-        _voiceBackend?.setScreenshotStreamingEnabled(enabled)
+        voiceBackend?.setScreenshotStreamingEnabled(enabled)
     }
 
     // MARK: - Onboarding
 
-    /// The post-setup shortcut hint follows the selected mode.
+    /// Shortcut hint after microphone setup.
     @Published var onboardingPromptText: String = ""
     @Published var onboardingPromptOpacity: Double = 0.0
     @Published var showOnboardingPrompt: Bool = false
 
     func triggerOnboarding() {
         refreshProviderKeyStatus()
-        guard hasSelectedModeKey, hasSelectedModePermissions else { return }
+        guard hasVoiceKey, allPermissionsGranted else { return }
         TipTourDefaults.hasCompletedOnboarding = true
         NotificationCenter.default.post(name: .tipTourDismissPanel, object: nil)
         hasCompletedOnboarding = true
@@ -996,9 +941,7 @@ final class CompanionManager: ObservableObject {
     }
 
     private func startOnboardingPromptStream() {
-        let message = selectedMode == .jev
-            ? "press control + K to give JEV a task"
-            : "press control + option to talk with Gemini"
+        let message = "Press Control + Option to talk"
         onboardingPromptText = ""
         showOnboardingPrompt = true
         onboardingPromptOpacity = 0.0
@@ -1047,8 +990,6 @@ final class CompanionManager: ObservableObject {
         AXUIElementSetMessagingTimeout(systemWide, 0.4)
 
         bindShortcutTransitions()
-        bindTextCommandShortcut()
-        bindRadialInputShortcut()
         bindHighlightTransitions()
         beginTrackingUserTargetApp()
 
@@ -1075,30 +1016,17 @@ final class CompanionManager: ObservableObject {
     }
 
     func stop() {
-        cancelTextCommand()
         stopVoiceSession()
-        tutorialTourController.stopPlayback()
         stopNativeDetection()
         globalPushToTalkShortcutMonitor.stop()
-        globalTextCommandShortcutMonitor.stop()
-        globalRadialInputShortcutMonitor.stop()
         globalHighlightShortcutMonitor.stop()
         overlayWindowManager.hideOverlay()
         shortcutTransitionCancellable?.cancel()
-        textCommandShortcutCancellable?.cancel()
-        radialInputShortcutCancellable?.cancel()
         highlightTransitionCancellable?.cancel()
         accessibilityCheckTimer?.invalidate()
         accessibilityCheckTimer = nil
         voiceAudioPowerCancellable?.cancel()
         voiceModelSpeakingCancellable?.cancel()
-    }
-
-    private func showOverlayForTutorialTour() {
-        guard hasDesktopPermissions, !isOverlayVisible else { return }
-        overlayWindowManager.hasShownOverlayBefore = true
-        overlayWindowManager.showOverlay(onScreens: NSScreen.screens, companionManager: self)
-        isOverlayVisible = true
     }
 
     func clearDetectedElementLocation() {
@@ -1330,7 +1258,7 @@ final class CompanionManager: ObservableObject {
 
     private static func topmostVisibleWindow(at globalAppKitPoint: CGPoint) -> WindowInfo? {
         let ownProcessIdentifier = NSRunningApplication.current.processIdentifier
-        return WindowEnumerator.visibleWindows()
+        return RustCuaDriver.visibleWindows()
             .filter { $0.layer == 0 }
             .filter { $0.pid > 0 && $0.pid != ownProcessIdentifier }
             .filter { windowInfo in
@@ -1352,13 +1280,9 @@ final class CompanionManager: ObservableObject {
 
         if currentlyHasAccessibility {
             globalPushToTalkShortcutMonitor.start()
-            globalTextCommandShortcutMonitor.start()
-            globalRadialInputShortcutMonitor.start()
             globalHighlightShortcutMonitor.start()
         } else {
             globalPushToTalkShortcutMonitor.stop()
-            globalTextCommandShortcutMonitor.stop()
-            globalRadialInputShortcutMonitor.stop()
             globalHighlightShortcutMonitor.stop()
         }
 
@@ -1387,6 +1311,7 @@ final class CompanionManager: ObservableObject {
             hasScreenContentPermission = TipTourDefaults.hasScreenContentPermission
         }
 
+        if !allPermissionsGranted, voiceState != .idle { stopVoiceSession() }
         if !previouslyHadAll && allPermissionsGranted {
             TipTourAnalytics.trackAllPermissionsGranted()
         }
@@ -1447,24 +1372,6 @@ final class CompanionManager: ObservableObject {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] transition in
                 self?.handleShortcutTransition(transition)
-            }
-    }
-
-    private func bindTextCommandShortcut() {
-        textCommandShortcutCancellable = globalTextCommandShortcutMonitor
-            .shortcutPressedPublisher
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] in
-                self?.presentTextCommandPanel()
-            }
-    }
-
-    private func bindRadialInputShortcut() {
-        radialInputShortcutCancellable = globalRadialInputShortcutMonitor
-            .switcherTransitionPublisher
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] transition in
-                self?.handleRadialInputSwitcherTransition(transition)
             }
     }
 
@@ -1547,7 +1454,7 @@ final class CompanionManager: ObservableObject {
     private func handleShortcutTransition(_ transition: PushToTalkShortcut.ShortcutTransition) {
         switch transition {
         case .pressed:
-            startVoiceInputFromUserGesture(reason: "hotkey press")
+            toggleVoice()
         case .released:
             TipTourAnalytics.trackPushToTalkReleased()
         case .none:
@@ -1555,174 +1462,9 @@ final class CompanionManager: ObservableObject {
         }
     }
 
-    private func startVoiceInputFromUserGesture(reason: String) {
-        guard hasCompletedOnboarding else {
-            presentTransientOverlayHint("Finish setup from the TipTour menu bar icon.")
-            return
-        }
-        guard selectedMode == .gemini else {
-            presentTransientOverlayHint("JEV is selected. Press Ctrl+K to type, or choose Gemini in Settings.")
-            return
-        }
-        guard !isTextCommandRunning else { return }
-        captureTargetAppContextForShortcutPress(reason: reason)
-
-        NotificationCenter.default.post(name: .tipTourDismissPanel, object: nil)
-        clearDetectedElementLocation()
-        WorkflowRunner.shared.stop()
-
-        showOnboardingPrompt = false
-        onboardingPromptText = ""
-        onboardingPromptOpacity = 0.0
-
-        TipTourAnalytics.trackPushToTalkStarted()
-
-        // Voice is intentionally a single realtime path. Text commands can
-        // use JEV, while speech should not branch into
-        // a second STT/TTS stack.
-        if voiceBackend.isActive || voiceStartTask != nil {
-            stopVoiceSession()
-            voiceState = .idle
-        } else {
-            startVoiceSession()
-            voiceState = .listening
-        }
-    }
-
-    private func presentTextCommandPanel() {
-        guard hasCompletedOnboarding else {
-            presentTransientOverlayHint("Finish setup from the TipTour menu bar icon.")
-            return
-        }
-        guard selectedMode == .jev else {
-            presentTransientOverlayHint("Choose JEV in Settings to use text commands.")
-            return
-        }
-        captureTargetAppContextForShortcutPress(reason: "text command")
-        NotificationCenter.default.post(name: .tipTourDismissPanel, object: nil)
-        textCommandActivityText = nil
-        textCommandPanelManager.show()
-        textCommandFocusRequest = UUID()
-
-        Task { [weak self] in
-            guard let self else { return }
-            if self.shouldRunNativeDetection {
-                await self.refreshNativeDetectionOverlay(reason: "text command opened")
-            }
-        }
-    }
-
-    private func handleRadialInputSwitcherTransition(_ transition: GlobalRadialInputShortcutMonitor.SwitcherTransition) {
-        switch transition {
-        case .began(let globalPoint):
-            beginRadialInputSwitcher(at: globalPoint)
-        case .moved(let globalPoint):
-            updateRadialInputSwitcherHover(at: globalPoint)
-        case .ended(let globalPoint):
-            endRadialInputSwitcher(at: globalPoint)
-        }
-    }
-
-    private func beginRadialInputSwitcher(at globalPoint: CGPoint) {
-        if hasCompletedOnboarding && hasDesktopPermissions && !isOverlayVisible {
-            overlayWindowManager.hasShownOverlayBefore = true
-            overlayWindowManager.showOverlay(onScreens: NSScreen.screens, companionManager: self)
-            isOverlayVisible = true
-        }
-
-        radialInputSwitcherCenter = globalPoint
-        highlightedRadialInputOption = nil
-        isRadialInputSwitcherVisible = true
-        NotificationCenter.default.post(name: .tipTourDismissPanel, object: nil)
-    }
-
-    private func updateRadialInputSwitcherHover(at globalPoint: CGPoint) {
-        guard isRadialInputSwitcherVisible,
-              let radialInputSwitcherCenter else { return }
-
-        highlightedRadialInputOption = radialInputOption(
-            for: globalPoint,
-            center: radialInputSwitcherCenter
-        )
-    }
-
-    private func endRadialInputSwitcher(at globalPoint: CGPoint) {
-        guard isRadialInputSwitcherVisible else { return }
-
-        let selectedOption = radialInputSwitcherCenter.flatMap {
-            radialInputOption(for: globalPoint, center: $0)
-        } ?? highlightedRadialInputOption
-
-        isRadialInputSwitcherVisible = false
-        radialInputSwitcherCenter = nil
-        highlightedRadialInputOption = nil
-
-        guard let selectedOption else { return }
-        performRadialInputOption(selectedOption)
-    }
-
-    private func radialInputOption(
-        for globalPoint: CGPoint,
-        center: CGPoint
-    ) -> RadialInputOption? {
-        let deltaX = globalPoint.x - center.x
-        let deltaY = globalPoint.y - center.y
-        let distance = hypot(deltaX, deltaY)
-        guard distance >= 24 else { return nil }
-
-        let angleInDegrees = atan2(deltaY, deltaX) * 180 / .pi
-        if angleInDegrees >= 30 && angleInDegrees <= 150 {
-            return .speak
-        }
-        if angleInDegrees >= -90 && angleInDegrees < 30 {
-            return .type
-        }
-        return .highlight
-    }
-
-    private func performRadialInputOption(_ option: RadialInputOption) {
-        switch option {
-        case .speak:
-            startVoiceInputFromUserGesture(reason: "radial speak")
-        case .type:
-            presentTextCommandPanel()
-        case .highlight:
-            presentFocusHighlightHintFromRadialSwitcher()
-        }
-    }
-
-    private func presentFocusHighlightHintFromRadialSwitcher() {
-        captureTargetAppContextForShortcutPress(reason: "radial highlight")
-        if hasCompletedOnboarding && hasDesktopPermissions && !isOverlayVisible {
-            overlayWindowManager.hasShownOverlayBefore = true
-            overlayWindowManager.showOverlay(onScreens: NSScreen.screens, companionManager: self)
-            isOverlayVisible = true
-        }
-
-        presentTransientOverlayHint("Hold Ctrl+Shift and drag to highlight")
-    }
-
-    private func presentTransientOverlayHint(_ message: String) {
-        onboardingPromptText = message
-        onboardingPromptOpacity = 1.0
-        showOnboardingPrompt = true
-
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.2) { [weak self] in
-            guard let self,
-                  self.onboardingPromptText == message else { return }
-            self.onboardingPromptOpacity = 0.0
-            self.showOnboardingPrompt = false
-            self.onboardingPromptText = ""
-        }
-    }
-
-    func dismissTextCommandPanel() {
-        cancelTextCommand()
-        textCommandPanelManager.hide()
-        textCommandActivityText = nil
-    }
-
     private func captureTargetAppContextForShortcutPress(reason: String) {
+        lastHoverWindowContext = nil
+        lastHoverTextSelectionContext = nil
         let hoverWindowContext = Self.windowContext(at: NSEvent.mouseLocation)
         if let hoverWindowContext {
             lastHoverWindowContext = hoverWindowContext
@@ -1816,7 +1558,7 @@ final class CompanionManager: ObservableObject {
         focusHighlightGlobalPoints = []
         currentFocusHighlightWindowContext = nil
         Task { [weak self] in
-            await self?.sendLatestFocusHighlightContextToGeminiIfPossible(
+            await self?.sendLatestFocusHighlightContextIfPossible(
                 forceFreshScreenshot: true,
                 shouldAskForAcknowledgement: true
             )
@@ -1838,11 +1580,11 @@ final class CompanionManager: ObservableObject {
     }
 
     @discardableResult
-    private func sendLatestFocusHighlightContextToGeminiIfPossible(
+    private func sendLatestFocusHighlightContextIfPossible(
         forceFreshScreenshot: Bool = false,
         shouldAskForAcknowledgement: Bool = false
     ) async -> Bool {
-        guard _voiceBackend?.isActive == true,
+        guard let voiceBackend, voiceBackend.isActive,
               let context = lastFocusHighlightContext else {
             return false
         }
@@ -1850,6 +1592,7 @@ final class CompanionManager: ObservableObject {
         let freshCapture = forceFreshScreenshot
             ? await voiceBackend.sendFreshScreenshotForUserContext()
             : nil
+        guard self.voiceBackend === voiceBackend, voiceBackend.isActive else { return false }
         voiceBackend.sendText(
             focusHighlightContextPrompt(
                 context,
@@ -1861,14 +1604,14 @@ final class CompanionManager: ObservableObject {
         return true
     }
 
-    private func sendLatestHoverWindowContextToGeminiIfPossible() {
-        guard _voiceBackend?.isActive == true,
+    private func sendLatestHoverWindowContextIfPossible() {
+        guard voiceBackend?.isActive == true,
               let hoverWindowContext = lastHoverWindowContext else {
             return
         }
 
-        voiceBackend.sendText(hoverWindowContextPrompt(hoverWindowContext))
-        voiceBackend.invalidateScreenshotHashCache()
+        voiceBackend?.sendText(hoverWindowContextPrompt(hoverWindowContext))
+        voiceBackend?.invalidateScreenshotHashCache()
     }
 
 
@@ -1975,7 +1718,7 @@ final class CompanionManager: ObservableObject {
 
     private static func windowContext(at globalAppKitPoint: CGPoint) -> FocusHighlightWindowContext? {
         let ownProcessIdentifier = NSRunningApplication.current.processIdentifier
-        return WindowEnumerator.visibleWindows()
+        return RustCuaDriver.visibleWindows()
             .filter { $0.layer == 0 }
             .filter { $0.pid > 0 && $0.pid != ownProcessIdentifier }
             .filter { windowInfo in
@@ -1993,7 +1736,7 @@ final class CompanionManager: ObservableObject {
         guard !highlightedBoundingRect.isNull else { return nil }
 
         let ownProcessIdentifier = NSRunningApplication.current.processIdentifier
-        return WindowEnumerator.visibleWindows()
+        return RustCuaDriver.visibleWindows()
             .filter { $0.layer == 0 }
             .filter { $0.pid > 0 && $0.pid != ownProcessIdentifier }
             .compactMap { windowInfo -> (windowInfo: WindowInfo, score: CGFloat)? in
@@ -2087,11 +1830,11 @@ final class CompanionManager: ObservableObject {
 
         for appKitPoint in candidatePoints {
             do {
-                let element = try AXInput.elementAt(appKitPointToCoreGraphicsPoint(appKitPoint))
+                let element = try RustCuaDriver.elementAt(appKitPointToCoreGraphicsPoint(appKitPoint))
                 var elementProcessIdentifier: pid_t = 0
                 AXUIElementGetPid(element, &elementProcessIdentifier)
                 guard elementProcessIdentifier == processIdentifier else { continue }
-                guard let fullText = AXInput.stringAttribute("AXValue", of: element),
+                guard let fullText = RustCuaDriver.stringAttribute("AXValue", of: element),
                       !fullText.isEmpty else { continue }
 
                 var screenPoint = appKitPointToCoreGraphicsPoint(appKitPoint)
@@ -2118,7 +1861,7 @@ final class CompanionManager: ObservableObject {
 
                 if resolvedFullText == nil {
                     resolvedFullText = fullText
-                    resolvedRole = AXInput.stringAttribute("AXRole", of: element)
+                    resolvedRole = RustCuaDriver.stringAttribute("AXRole", of: element)
                     resolvedRange = wordRange
                 } else if resolvedFullText == fullText,
                           let currentRange = resolvedRange {
@@ -2225,16 +1968,16 @@ final class CompanionManager: ObservableObject {
 
         for appKitPoint in candidatePoints {
             do {
-                let element = try AXInput.elementAt(appKitPointToCoreGraphicsPoint(appKitPoint))
+                let element = try RustCuaDriver.elementAt(appKitPointToCoreGraphicsPoint(appKitPoint))
                 var elementProcessIdentifier: pid_t = 0
                 AXUIElementGetPid(element, &elementProcessIdentifier)
                 guard elementProcessIdentifier == processIdentifier else { continue }
 
                 return FocusHighlightElementContext(
-                    role: AXInput.stringAttribute("AXRole", of: element),
-                    title: AXInput.stringAttribute("AXTitle", of: element),
-                    value: AXInput.stringAttribute("AXValue", of: element),
-                    description: AXInput.stringAttribute("AXDescription", of: element),
+                    role: RustCuaDriver.stringAttribute("AXRole", of: element),
+                    title: RustCuaDriver.stringAttribute("AXTitle", of: element),
+                    value: RustCuaDriver.stringAttribute("AXValue", of: element),
+                    description: RustCuaDriver.stringAttribute("AXDescription", of: element),
                     globalAppKitFrame: globalAppKitFrame(of: element)
                 )
             } catch {
@@ -2269,7 +2012,7 @@ final class CompanionManager: ObservableObject {
     }
 
     private static func globalAppKitFrame(of element: AXUIElement) -> CGRect? {
-        guard let screenRect = AXInput.screenBoundingRect(of: element) else { return nil }
+        guard let screenRect = RustCuaDriver.screenBoundingRect(of: element) else { return nil }
         return coreGraphicsRectToAppKitRect(screenRect)
     }
 
@@ -2377,7 +2120,7 @@ final class CompanionManager: ObservableObject {
             pointHandler: { [weak self] resolution in
                 self?.pointAtResolution(resolution)
             },
-            latestCapture: _voiceBackend?.latestCapture
+            latestCapture: voiceBackend?.latestCapture
         )
     }
 
@@ -2516,119 +2259,88 @@ final class CompanionManager: ObservableObject {
             .joined(separator: " ")
     }
 
-    /// Start a Gemini Live session on hotkey press. Two things run in
-    /// parallel from the instant the hotkey fires:
-    ///   1. WebSocket open + Gemini session setup (~300-500ms)
-    ///   2. Real AX-tree prefetch on the user's target app — walks the
-    ///      frontmost app's AX tree and primes the set-of-marks cache so
-    ///      the moment Gemini emits its first tool call, the resolver
-    ///      already has the AX data it needs.
-    ///
-    /// The prefetch overlaps the user's first words / Gemini's session
-    /// setup, so the latency cost (typically 50-300ms on Cocoa apps,
-    /// up to 1s on heavy Electron trees) lands entirely in "free" time.
-    /// This is the single biggest perceived-latency win on the warm
-    /// path: by the time the first CUA plan arrives,
-    /// resolution returns in ~10-30ms instead of 100-400ms.
-    func startVoiceSession() {
-        guard selectedMode == .gemini, hasCompletedOnboarding else { return }
-        guard voiceStartTask == nil else { return }
-        guard !isTextCommandRunning else {
-            textCommandActivityText = "Stop JEV before starting voice"
+    var canSubmitRecording: Bool { recording != nil && voiceState == .listening }
+
+    func toggleVoice() {
+        if canSubmitRecording, let recording, let speechModel, let voiceSessionID {
+            recordingMeter?.cancel()
+            currentAudioPowerLevel = 0
+            voiceState = .processing
+            voiceStartTask = Task {
+                do {
+                    let transcript = try await recording.finish(modelID: speechModel.id)
+                    try Task.checkCancellation()
+                    guard self.voiceSessionID == voiceSessionID else { return }
+                    self.recording = nil
+                    lastTranscript = transcript
+                    let context = lastFocusHighlightContext.map {
+                        focusHighlightContextPrompt($0, capture: nil, shouldAskForAcknowledgement: false)
+                    } ?? lastHoverWindowContext.map(hoverWindowContextPrompt)
+                    try await makeBackend().start(transcript: transcript, context: context)
+                    guard self.voiceSessionID == voiceSessionID else { return }
+                    replyTimeout = Task {
+                        try? await Task.sleep(for: .seconds(90))
+                        guard !Task.isCancelled, self.voiceSessionID == voiceSessionID else { return }
+                        showVoiceError(VoiceFailure("No reply. Try again."))
+                    }
+                } catch {
+                    if self.voiceSessionID == voiceSessionID { showVoiceError(error) }
+                }
+            }
             return
         }
-        if shouldRunNativeDetection {
-            scheduleNativeDetectionOverlayRefresh(reason: "voice session started", debounceNanoseconds: 0)
+        guard voiceState == .idle else { stopVoiceSession(); return }
+        guard hasCompletedOnboarding, hasVoiceKey, allPermissionsGranted else {
+            NotificationCenter.default.post(name: .tipTourShowSetup, object: nil)
+            return
         }
 
-        Task.detached(priority: .userInitiated) {
-            await Self.prefetchAccessibilityTreeForTargetApp()
-        }
-
+        NotificationCenter.default.post(name: .tipTourDismissPanel, object: nil)
+        clearDetectedElementLocation()
+        WorkflowRunner.shared.stop()
+        showOnboardingPrompt = false
+        TipTourAnalytics.trackPushToTalkStarted()
+        let sessionID = UUID()
+        voiceSessionID = sessionID
+        voiceState = .starting
+        voiceError = nil
+        lastTranscript = nil
+        previousInputTranscriptLength = 0
+        handledToolCallIDsThisUtterance.removeAll()
+        acceptedToolCallIDThisUtterance = nil
+        voicePanel.show(companionManager: self)
         voiceStartTask = Task {
-            defer { voiceStartTask = nil }
             do {
-                try await voiceBackend.start(initialScreenshot: nil)
+                try await Task.sleep(for: .milliseconds(10))
+                if speechModel != nil {
+                    guard HexSpeech.executable != nil else {
+                        throw VoiceFailure("Install Hex or choose Direct audio in Settings.")
+                    }
+                    let recording = try HexVoiceRecording()
+                    self.recording = recording
+                    voiceState = .listening
+                    recordingMeter = Task {
+                        while !Task.isCancelled {
+                            currentAudioPowerLevel = recording.level
+                            try? await Task.sleep(for: .milliseconds(40))
+                        }
+                    }
+                    prepareVoiceContext()
+                } else {
+                    try await makeBackend().start()
+                }
             } catch {
-                guard !Task.isCancelled else { return }
-                voiceState = .idle
-                lastTranscript = error.localizedDescription
-                print("[GeminiLive] Failed to start session: \(error.localizedDescription)")
+                if voiceSessionID == sessionID { showVoiceError(error) }
             }
         }
     }
 
-    func submitTextCommand(_ prompt: String) {
-        guard !isTextCommandRunning, !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        guard !(KeychainStore.jevAPIKey ?? "").isEmpty else {
-            textCommandActivityText = "Add your JEV key in Settings → Models"
-            return
+    private func prepareVoiceContext() {
+        captureTargetAppContextForShortcutPress(reason: "voice shortcut")
+        if shouldRunNativeDetection {
+            scheduleNativeDetectionOverlayRefresh(reason: "voice session started", debounceNanoseconds: 0)
         }
-        let runID = UUID()
-        textCommandRunID = runID
-        isTextCommandRunning = true
-        jevStep = nil
-        textCommandPanelManager.setResultsHeight(0)
-        stopVoiceSession()
-        textCommandTask = Task { [weak self] in
-            guard let self, self.textCommandRunID == runID, !Task.isCancelled else { return }
-            await self.runTextCommand(prompt, runID: runID)
-            guard self.textCommandRunID == runID else { return }
-            self.finishTextCommand()
-        }
-    }
-
-    func cancelTextCommand() {
-        guard isTextCommandRunning else { return }
-        textCommandRunID = nil
-        textCommandTask?.cancel()
-        WorkflowRunner.shared.stop()
-        finishTextCommand()
-        jevStep = nil
-        textCommandPanelManager.setResultsHeight(0)
-        textCommandActivityText = "Stopped"
-    }
-
-    private func finishTextCommand() {
-        textCommandRunID = nil
-        textCommandTask = nil
-        isTextCommandRunning = false
-        voiceState = .idle
-        textCommandPanelManager.setTrackingFrozen(false)
-        if !isAccurateGroundingEnabled && !isDetectionOverlayEnabled { stopNativeDetection() }
-        textCommandFocusRequest = UUID()
-    }
-
-    private func runTextCommand(_ prompt: String, runID: UUID) async {
-        let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        PipelineLogStore.shared.record(category: "text_command", name: "submitted",
-            status: "received", message: trimmedPrompt)
-        voiceState = .processing
-        textCommandActivityText = "JEV is looking at the screen"
-        textCommandPanelManager.setTrackingFrozen(true)
-        let loop = JevPointerLoop(engine: engineFacade) { [weak self] snapshot in
-            guard let self, self.textCommandRunID == runID else { return }
-            self.jevStep = snapshot
-            self.textCommandPanelManager.setResultsHeight(JevStepPanelView.height(for: snapshot))
-            self.textCommandActivityText = snapshot.note.isEmpty
-                ? "Step \(snapshot.step) — \(snapshot.detected) elements"
-                : snapshot.note
-        }
-        let outcome = await loop.run(task: trimmedPrompt, app: currentPointerTargetAppName())
-        guard textCommandRunID == runID else { return }
-        textCommandActivityText = outcome.message
-        if !outcome.ok { lastTranscript = outcome.message }
-        PipelineLogStore.shared.record(category: "jev_loop", name: "finished",
-            status: outcome.ok ? "ok" : "stopped", message: outcome.message,
-            metadata: ["steps": String(outcome.steps), "input_tokens": String(outcome.inputTokens),
-                       "reason": outcome.reason ?? ""])
-    }
-
-    private func currentPointerTargetAppName() -> String? {
-        lastFocusHighlightContext?.hoveredWindow?.appName
-            ?? lastHoverWindowContext?.appName
-            ?? AccessibilityTreeResolver.userTargetAppOverride?.localizedName
-            ?? NSWorkspace.shared.frontmostApplication?.localizedName
+        Task.detached(priority: .userInitiated) { await Self.prefetchAccessibilityTreeForTargetApp() }
     }
 
     /// Walk the user's target app AX tree to prime caches so the first
@@ -2650,10 +2362,35 @@ final class CompanionManager: ObservableObject {
         _ = await ElementResolver.shared.tryAccessibilityTree(label: "__warmup__")
     }
 
-    /// End the Gemini Live session.
+    private func showVoiceError(_ error: Error) {
+        endVoiceSession(cancelWorkflow: true)
+        voiceError = error.localizedDescription
+        voicePanel.show(companionManager: self)
+    }
+
     func stopVoiceSession() {
+        endVoiceSession(cancelWorkflow: voiceSessionID != nil)
+    }
+
+    private func endVoiceSession(cancelWorkflow: Bool) {
+        voiceSessionID = nil
         voiceStartTask?.cancel()
-        WorkflowRunner.shared.stop()
-        _voiceBackend?.stop()
+        voiceStartTask = nil
+        recordingMeter?.cancel()
+        recordingMeter = nil
+        replyTimeout?.cancel()
+        replyTimeout = nil
+        recording?.discard()
+        recording = nil
+        if cancelWorkflow { WorkflowRunner.shared.stop() }
+        voiceAudioPowerCancellable?.cancel()
+        voiceModelSpeakingCancellable?.cancel()
+        voiceBackend?.stop()
+        voiceBackend = nil
+        currentAudioPowerLevel = 0
+        voiceState = .idle
+        voiceError = nil
+        lastTranscript = nil
+        voicePanel.hide()
     }
 }

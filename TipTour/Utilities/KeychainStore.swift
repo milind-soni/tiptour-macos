@@ -46,7 +46,7 @@ enum KeychainStore {
             return true
         }
 
-        // Either no existing item or update failed — try to add fresh.
+        guard updateStatus == errSecItemNotFound else { return false }
         var addQuery = query
         addQuery[kSecValueData as String] = data
         // Only accessible after the device has been unlocked (standard
@@ -92,27 +92,4 @@ enum KeychainStore {
         let status = SecItemDelete(query as CFDictionary)
         return status == errSecSuccess || status == errSecItemNotFound
     }
-
-    // MARK: - TipTour-specific keys
-
-    /// Gemini API key the user has pasted directly into the app.
-    static var geminiAPIKey: String? {
-        get { get(forKey: "geminiAPIKey") }
-        set { set(newValue ?? "", forKey: "geminiAPIKey") }
-    }
-
-    /// TypeSafe API key for JEV text commands.
-    static var jevAPIKey: String? {
-        get { get(forKey: "jevAPIKey") }
-        set { set(newValue ?? "", forKey: "jevAPIKey") }
-    }
-
-    /// Elorian API key for "Learn from a video" tutorial tours. It is not a
-    /// mode, so it works alongside whichever mode is selected.
-    static let elorianAPIKeyName = "elorianAPIKey"
-    static var elorianAPIKey: String? {
-        get { get(forKey: elorianAPIKeyName) }
-        set { set(newValue ?? "", forKey: elorianAPIKeyName) }
-    }
-
 }

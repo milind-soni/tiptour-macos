@@ -9,7 +9,7 @@
 //  Hamming distance gives a robust "is this scene meaningfully different"
 //  signal that ignores cursor blinks, antialiasing jitter, and 1px scroll.
 //
-//  Why this exists: GeminiLiveSession sends a fresh JPEG every 3s. When the
+//  Why this exists: LiveVoiceSession sends a fresh JPEG every 3s. When the
 //  user is reading a long document or watching something render, frames are
 //  pixel-identical but we still pay the ScreenCaptureKit + JPEG encode +
 //  WebSocket bandwidth + Gemini per-image input tokens. Skipping unchanged

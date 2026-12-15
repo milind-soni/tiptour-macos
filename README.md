@@ -1,62 +1,47 @@
-<div align="center">
-
-<img src="gemnew.png" alt="TipTour cursor actions" width="900" />
-
 # TipTour
 
-**This and That**
+Press **Control + Option** and speak. TipTour opens a small floating panel above your work, listens, and shows what it heard. Ask “Where’s Export?” or “Open Notes.” Press **Escape** or click **Stop** to cancel.
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
-[![Platform: macOS 14.2+](https://img.shields.io/badge/Platform-macOS%2014.2+-black)](https://www.apple.com/macos)
+<p align="center">
+  <img src="docs/voice.png" alt="TipTour voice panel showing a live transcript and stop button" width="239" />
+</p>
 
-</div>
+## Set up voice
 
-A macOS menu bar companion with two modes, powered by your own API keys.
+1. Open TipTour from the Mac menu bar. Choose **OpenAI** or **Gemini** and save your own [OpenAI](https://platform.openai.com/api-keys) or [Gemini](https://aistudio.google.com/apikey) API key in macOS Keychain.
+2. Allow Microphone, Accessibility, Screen Recording, and Screen Content access. Choose **Finish setup**.
+3. In **Settings → Voice**, choose how to speak to [GPT-Realtime-2.1](https://developers.openai.com/api/docs/models/gpt-realtime-2.1) or [Gemini 4 Live](https://aistudio.google.com/docs/models/gemini-4-live). Your key must have access to the selected model.
 
-| Mode | Shortcut | What it does |
+| Speech input | First press of ⌃⌥ | Second press of ⌃⌥ |
 | --- | --- | --- |
-| Gemini realtime | Ctrl+Option | Talk about your screen and ask for one desktop action per turn. Press again to stop. |
-| JEV text | Ctrl+K | Type a click-based task. JEV chooses from locally detected controls, then TipTour executes and validates each action. |
+| Direct audio (default) | Start a live conversation with your provider | End the conversation |
+| [Hex](https://github.com/anomalyco/hex) | Record one request on your Mac | Transcribe locally and send the text for a spoken reply |
 
-**JEV is selected by default.** On first launch, choose JEV or Gemini, save that mode’s API key, then grant its permissions. JEV does not require microphone access. You can switch later in **Settings → Models**, which shows only the selected mode’s key field. Keys stay in macOS Keychain. There are no shared keys, hosted key proxies, or keys loaded from other projects.
+For local transcription, install a current Hex build with its file transcription CLI. Download a model in Hex, then choose **Refresh models** in TipTour. You can select Parakeet, Whisper, or another model listed by Hex. TipTour passes the model for each request and leaves your Hex default alone. Escape discards an unfinished recording.
 
-Shortcuts activate only the selected mode. The primary menu-bar button and welcome hint follow your selection.
+<p align="center">
+  <img src="docs/menu.png" alt="TipTour voice menu, model shortcut, Auto-click and Remote Screenshots" width="342" />
+</p>
 
-## Using TipTour
+## Desktop controls and privacy
 
-- Gemini supports clicking, typing, shortcuts, app/URL opening, scrolling, and highlighted text edits. It also supports creating an Apple Notes note from supplied content.
-- JEV supports single, double, and right clicks. It reads screen labels and locations from local detection; it cannot see images or generate replacement text. Use Gemini for writing or keyboard actions.
-- Press **Escape** in the text panel or click **Stop** to cancel JEV. JEV acts on its top-ranked target without a confidence cutoff. The loop stops when JEV chooses none or reports completion, on an execution pause/failure, or at its 12-action limit.
-- Hold **Ctrl+Shift** and paint over an area to give Gemini focus context.
-- Hold **Ctrl+Option+Command** for the Speak / Type / Highlight shortcut chooser.
-- **Auto-click** lets TipTour act. **Point only** lets Gemini indicate where you should click. JEV requires auto-click.
+- **Control + Shift** lets you paint over a region to focus a request.
+- **Auto-click** lets TipTour perform one desktop action per spoken turn. Turn it off to have TipTour point while you click. Turn off **Allow desktop actions** to block desktop input.
+- **Remote Screenshots** sends visual context to the selected provider during voice sessions. Turn it off to keep screen images local. App names, accessibility labels, selected text, focus context and tool results can still be shared.
+- Direct audio streams microphone audio to the provider. Hex transcribes a temporary WAV on your Mac. TipTour deletes it after transcription or cancellation. Both options use the selected provider for replies. Provider API charges may apply.
 
-Settings also contains desktop action access, screenshot privacy, permissions, and optional debug visuals. TipTour does not record your screen and has no video creation or image-generation pipeline.
+## Build and test
 
-## Learn from a video
+Requires macOS 14.2+, Xcode and [Rust via rustup](https://rustup.rs/) with Cargo. Tested with Rust 1.97.1. For universal builds, install both Rust targets with `rustup target add aarch64-apple-darwin x86_64-apple-darwin`.
 
-Paste a tutorial link (YouTube, Loom, or a direct `.mp4`) into **Learn from a video** in the menu bar panel, or choose a video file. [Elorian](https://elorian.ai) watches the tutorial and turns it into a step-by-step tour; press play and TipTour points at each control on your own screen and waits for you to click it, type, or press the shortcut. There are no Next buttons: a step moves on when you do it, and **Escape** stops the tour. TipTour never clicks for you in a tour.
+Open `tiptour-macos.xcodeproj`, select your signing team, then build and run. Xcode fetches and verifies the pinned [CUA Rust driver 0.76.3](https://github.com/trycua/cua/releases/tag/cua-driver-rs-v0.76.3) source on the first build. It links the library into TipTour. You can also build from the terminal.
 
-- Needs an Elorian API key (Settings → Models) and works with either mode. YouTube links need [yt-dlp](https://github.com/yt-dlp/yt-dlp) (`brew install yt-dlp`); English captions are used when the video has them.
-- Building a tour takes a few minutes per 90 s of video and roughly $0.15–$1 of Elorian credit per short tutorial. Tours are saved and replay instantly.
-- Each step is found on your screen with TipTour's local grounding first. If that misses and **Remote Screenshots** is on, Elorian points at it on a screenshot, using the target as it looked in the video.
+```sh
+xcodebuild -project tiptour-macos.xcodeproj -scheme tiptour-macos -configuration Debug build
+scripts/test-voice.sh
+cargo test --locked --manifest-path RustDriver/Cargo.toml
+```
 
-## Privacy and permissions
+The voice tests run without credentials, microphone capture, or an app launch. Build once before running Cargo tests so the pinned CUA source is available. Rebuilding with another signing identity may require granting macOS permissions again.
 
-Gemini receives microphone audio and, when enabled, screenshots. JEV receives your typed task, locally detected labels/locations, and recent action history; screenshots stay local. Both modes use the shared local grounding and action engine.
-
-Learn from a video sends the tutorial video you choose (and its captions) to Elorian, and deletes the upload when the tour is built. During a tour, a screenshot goes to Elorian only when local grounding cannot find a step and Remote Screenshots is on.
-
-Accessibility permission is needed to inspect and control apps. macOS Screen Recording / Screen Content permission enables screenshots and local screen detection; it does **not** mean TipTour records videos. Microphone access is only needed for Gemini voice.
-
-## Build
-
-Requires macOS 14.2+ and a current Xcode with Swift support. Open `tiptour-macos.xcodeproj`, select the TipTour scheme, set your signing team, and build/run in Xcode. Package dependencies resolve through Xcode.
-
-Use Xcode for app builds: terminal `xcodebuild` is prohibited by this repository's workflow to preserve the installed app's macOS permissions. Run `scripts/test-jev.sh` for isolated JEV decision tests without installing or launching the app.
-
-## Code
-
-See [source layout](docs/source-layout.md) and [local harness contract](docs/tiptour-agent-contract.md). `main` is the integration branch for both modes; feature branches are temporary PR work.
-
-MIT licensed. See [LICENSE](LICENSE).
+See the [source layout](docs/source-layout.md), [local harness](docs/tiptour-agent-contract.md), [license](LICENSE), and [CUA notices](TipTour/CUA-LICENSE.txt).

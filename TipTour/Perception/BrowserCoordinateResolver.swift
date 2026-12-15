@@ -10,7 +10,6 @@
 
 import AppKit
 import CoreGraphics
-import CuaDriverCore
 import Foundation
 
 final class BrowserCoordinateResolver: @unchecked Sendable {
@@ -30,23 +29,12 @@ final class BrowserCoordinateResolver: @unchecked Sendable {
         let score: Double
     }
 
-    private let cdpCandidatePorts = [9222, 9223, 9224, 9225, 9230]
-
     func resolve(label: String, targetAppHint: String?) async -> BrowserResolution? {
         guard isBrowserTarget(targetAppHint: targetAppHint) else { return nil }
 
-        guard let port = await CDPClient.findPageTarget(ports: cdpCandidatePorts) else {
-            print("[BrowserResolver] no CDP page target available for \"\(label)\"")
-            return nil
-        }
-
         do {
-            let result = try await CDPClient.evaluate(
-                javascript: Self.domMatchJavaScript(for: label),
-                port: port
-            )
-            guard let data = result.data(using: .utf8),
-                  let match = try? JSONDecoder().decode(DOMMatch.self, from: data),
+            let data = try await RustCuaDriver.matchDOM(javascript: Self.domMatchJavaScript(for: label))
+            guard let match = try? JSONDecoder().decode(DOMMatch.self, from: data),
                   match.score > 0 else {
                 print("[BrowserResolver] CDP found no DOM match for \"\(label)\"")
                 return nil
