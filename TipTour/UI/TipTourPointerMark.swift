@@ -42,14 +42,3 @@ struct TipTourPointerMark: Shape {
         return path
     }
 }
-
-struct TipTourPointerIcon: View {
-    var color: Color = DS.Colors.textSecondary
-    var size: CGFloat = 18
-
-    var body: some View {
-        TipTourPointerMark()
-            .fill(color)
-            .frame(width: size, height: size)
-    }
-}

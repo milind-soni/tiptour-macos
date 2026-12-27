@@ -3,12 +3,27 @@ import SwiftUI
 
 @MainActor
 final class VoicePanelManager {
+    private var canvas: NSPanel?
     private var panel: NSPanel?
     private var escapeMonitors: [Any] = []
 
-    func show(companionManager: CompanionManager) {
+    func show(companionManager: CompanionManager, screen: NSScreen) {
         hide()
-        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main else { return }
+        let canvas = NSPanel(contentRect: screen.frame, styleMask: [.borderless, .nonactivatingPanel],
+                             backing: .buffered, defer: false)
+        canvas.isOpaque = false
+        canvas.backgroundColor = .clear
+        canvas.ignoresMouseEvents = true
+        canvas.hasShadow = false
+        canvas.hidesOnDeactivate = false
+        canvas.level = .floating
+        canvas.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+        canvas.sharingType = .none
+        canvas.contentView = NSHostingView(rootView: ScreenCanvas(companionManager: companionManager,
+            topInset: screen.frame.maxY - screen.visibleFrame.maxY))
+        canvas.setFrame(screen.frame, display: true)
+        canvas.orderFrontRegardless()
+        self.canvas = canvas
         let panel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.isOpaque = false
         panel.backgroundColor = .clear
@@ -51,6 +66,9 @@ final class VoicePanelManager {
     func hide() {
         escapeMonitors.forEach(NSEvent.removeMonitor)
         escapeMonitors.removeAll()
+        canvas?.orderOut(nil)
+        canvas?.contentView = nil
+        canvas = nil
         panel?.orderOut(nil)
         panel?.contentView = nil
         panel = nil
@@ -61,114 +79,76 @@ struct VoicePanelView: View {
     @ObservedObject var companionManager: CompanionManager
     var resize: (CGSize) -> Void = { _ in }
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var appeared = false
-
-    private var caption: String {
-        if let error = companionManager.voiceError { return error }
-        if let transcript = companionManager.lastTranscript, !transcript.isEmpty { return transcript }
-        switch companionManager.voiceState {
-        case .idle, .starting: return "Starting…"
-        case .listening: return companionManager.voiceProvider.selectsControls ? "Listening · pause to send" : "Listening…"
-        case .processing: return companionManager.speechModel == nil ? "Thinking…" : "Transcribing…"
-        case .responding: return "Speaking…"
-        }
-    }
 
     var body: some View {
-        let hasError = companionManager.voiceError != nil
-        VStack(spacing: -3) {
-            VoiceBloom(level: companionManager.currentAudioPowerLevel,
-                       state: companionManager.voiceState, hasError: hasError)
-                .accessibilityHidden(true)
-                .zIndex(1)
-                .allowsHitTesting(false)
-            HStack(spacing: 8) {
-                Text(caption)
-                    .font(.system(size: 13, weight: .medium, design: .rounded))
-                    .lineLimit(hasError ? 3 : 1)
-                    .truncationMode(.head)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: 295)
-                    .help(caption)
-                if companionManager.canSubmitRecording {
-                    control("Send recording", icon: "arrow.up", action: companionManager.toggleVoice)
+        VStack(spacing: -5) {
+            VoiceBloom(level: companionManager.level, working: companionManager.caption != "Listening")
+            HStack(spacing: 7) {
+                Text(companionManager.caption)
+                    .font(.system(size: 12, weight: .medium))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .frame(maxWidth: 240)
+                    .fixedSize(horizontal: true, vertical: false)
+                Button(action: companionManager.stopVoiceSession) {
+                    RoundedRectangle(cornerRadius: 1.4)
+                        .fill(Color(nsColor: .windowBackgroundColor))
+                        .frame(width: 7, height: 7)
+                        .frame(width: 18, height: 18)
+                        .background(.primary, in: Circle())
                 }
-                control(hasError ? "Dismiss" : "Stop voice", icon: hasError ? "xmark" : "stop.fill",
-                        action: companionManager.stopVoiceSession)
+                .buttonStyle(.plain)
+                .clickable()
+                .help("Stop listening (Esc)")
+                .accessibilityLabel("Stop listening")
             }
-            .padding(.leading, 14)
-            .padding(.trailing, 6)
-            .padding(.vertical, 6)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18))
-            .clipShape(RoundedRectangle(cornerRadius: 18))
-            .overlay(RoundedRectangle(cornerRadius: 18).strokeBorder(.primary.opacity(0.12), lineWidth: 0.7))
-            .shadow(color: .black.opacity(0.14), radius: 7, y: 3)
+            .padding(.leading, 11)
+            .padding(.trailing, 5)
+            .padding(.vertical, 5)
+            .background(.regularMaterial, in: Capsule())
+            .overlay(Capsule().strokeBorder(.primary.opacity(0.12), lineWidth: 0.7))
+            .shadow(color: .black.opacity(0.14), radius: 5, y: 2)
         }
-        .padding(.horizontal, 12)
-        .padding(.bottom, 14)
         .fixedSize()
+        .padding(.horizontal, 9)
+        .padding(.bottom, 10)
         .background(GeometryReader { geometry in
             Color.clear.onChange(of: geometry.size, initial: true) { _, size in resize(size) }
         })
-        .scaleEffect(appeared || reduceMotion ? 1 : 0.86, anchor: .top)
-        .onAppear { withAnimation(.spring(duration: 0.32, bounce: 0.26)) { appeared = true } }
-    }
-
-    private func control(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: icon)
-                .font(.system(size: icon == "stop.fill" ? 9 : 11, weight: .bold))
-                .foregroundStyle(Color(nsColor: .windowBackgroundColor))
-                .frame(width: 23, height: 23)
-                .background(Color.primary, in: Circle())
-        }
-        .buttonStyle(VoiceControlStyle())
-        .pointerCursor()
-        .help(title)
-        .accessibilityLabel(title)
-    }
-}
-
-private struct VoiceControlStyle: ButtonStyle {
-    @State private var hovered = false
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .opacity(configuration.isPressed ? 0.55 : hovered ? 0.78 : 1)
-            .onHover { hovered = $0 }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: companionManager.caption)
     }
 }
 
 private struct VoiceBloom: View {
-    let level: CGFloat
-    let state: CompanionVoiceState
-    let hasError: Bool
+    let level: Float
+    let working: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1 / 30, paused: reduceMotion || hasError)) { timeline in
-            let phase = reduceMotion || hasError ? 0 : timeline.date.timeIntervalSinceReferenceDate
-            let energy = state == .responding ? 0.5 + 0.3 * sin(phase * 6) : min(1, sqrt(max(0, level)) * 1.7)
-            let tint = hasError ? Color.orange : Color.cyan
-            let core = hasError ? Color.red : Color.blue
+        TimelineView(.animation(minimumInterval: 1 / 30, paused: reduceMotion)) { timeline in
+            let phase = reduceMotion ? 0 : timeline.date.timeIntervalSinceReferenceDate
+            let energy = working ? 0.7 : min(1, sqrt(Double(level)) * 2.6)
             ZStack {
-                Circle().fill(tint.opacity(0.35)).blur(radius: 6)
-                ForEach(0..<6, id: \.self) { index in
+                Circle().fill(Color.cyan.opacity(0.28)).blur(radius: 6)
+                ForEach(0..<7, id: \.self) { index in
                     let pulse = sin(phase * 3 + Double(index) * 2)
                     Circle()
-                        .fill(LinearGradient(colors: [.white.opacity(0.9), tint.opacity(0.82), core],
+                        .fill(LinearGradient(colors: [.white.opacity(0.94), .cyan.opacity(0.83), .blue],
                                              startPoint: .top, endPoint: .bottom))
-                        .frame(width: 26, height: 26)
-                        .offset(y: -9 - energy * (4 + pulse * 3))
-                        .rotationEffect(.degrees(Double(index) * 60 + phase * (state == .processing ? 95 : 14)))
+                        .frame(width: 21, height: 21)
+                        .offset(y: -14 - energy * (3 + pulse * 3))
+                        .rotationEffect(.degrees(Double(index) * 360 / 7 + phase * (working ? 95 : 13)))
                 }
-                .blur(radius: 2.2)
-                Circle().fill(RadialGradient(colors: [core, tint.opacity(0)], center: .center, startRadius: 2, endRadius: 21))
-                TipTourPointerIcon(color: .white, size: 20)
-                    .shadow(color: core.opacity(0.8), radius: 3)
+                .blur(radius: 1.6)
+                Circle().fill(RadialGradient(colors: [.blue, .cyan.opacity(0)], center: .center, startRadius: 2, endRadius: 22))
+                TipTourPointerMark()
+                    .fill(Color(red: 0.025, green: 0.13, blue: 0.25))
+                    .frame(width: 24, height: 24)
+                    .shadow(color: .white.opacity(0.72), radius: 2)
             }
             .frame(width: 48, height: 48)
-            .scaleEffect(reduceMotion ? 1 : 0.91 + 0.13 * energy)
-            .frame(width: 62, height: 60)
+            .scaleEffect(reduceMotion ? 1 : 0.94 + 0.12 * energy)
+            .frame(width: 62, height: 56)
         }
     }
 }

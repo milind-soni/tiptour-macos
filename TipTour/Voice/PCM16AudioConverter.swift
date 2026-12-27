@@ -1,16 +1,7 @@
-//
-//  PCM16AudioConverter.swift
-//  TipTour
-//
-//  Converts AVAudioPCMBuffers (whatever the mic produces) into PCM16 mono
-//  Data at a target sample rate. Used by LiveVoiceSession to feed the
-//  voice provider at 16 or 24 kHz.
-//
-
 import AVFoundation
 import Foundation
 
-nonisolated final class BuddyPCM16AudioConverter {
+nonisolated final class PCM16AudioConverter {
     private let targetAudioFormat: AVAudioFormat
     private var monoFloatInputFormat: AVAudioFormat?
     private var audioConverter: AVAudioConverter?
@@ -155,7 +146,7 @@ nonisolated final class BuddyPCM16AudioConverter {
     private func logConversionFailure(_ reason: String) {
         conversionFailureCount += 1
         if conversionFailureCount <= 3 || conversionFailureCount % 100 == 0 {
-            print("[GeminiLiveAudio] mic PCM conversion failed #\(conversionFailureCount): \(reason)")
+            print("[Whisper] mic PCM conversion failed #\(conversionFailureCount): \(reason)")
         }
     }
 }

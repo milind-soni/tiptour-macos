@@ -2,14 +2,50 @@ use super::owned_string;
 use std::ffi::{c_char, CStr};
 use std::panic::catch_unwind;
 use std::ptr::null_mut;
+use std::sync::{Mutex, MutexGuard};
 use transcribe_cpp::{CancelToken, Model, RunOptions};
 
 const SAMPLE_RATE: usize = 16_000;
 
+static WHISPER: Mutex<Option<Model>> = Mutex::new(None);
+
+extern "C" fn release_whisper() {
+    // Wait for any final decode before Metal destroys its shared device.
+    WHISPER
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .take();
+}
+
+fn whisper(path: &str) -> Option<MutexGuard<'static, Option<Model>>> {
+    extern "C" {
+        fn atexit(callback: extern "C" fn()) -> i32;
+    }
+    let mut cached = WHISPER.lock().ok()?;
+    if cached.is_none() {
+        let model = Model::load(path).ok()?;
+        // Rust statics have no destructor. Register after Metal initializes so we run first.
+        if unsafe { atexit(release_whisper) } != 0 {
+            return None;
+        }
+        *cached = Some(model);
+    }
+    Some(cached)
+}
+
+/// # Safety
+/// The model path must remain a valid NUL-terminated string throughout preparation.
 #[no_mangle]
-pub extern "C" fn tiptour_speech_prepare() {
-    // Device discovery initializes Metal once, without loading any model weights.
-    let _ = catch_unwind(transcribe_cpp::device_count);
+pub unsafe extern "C" fn tiptour_speech_prepare(path: *const c_char) -> bool {
+    catch_unwind(|| {
+        !path.is_null()
+            && CStr::from_ptr(path)
+                .to_str()
+                .ok()
+                .and_then(whisper)
+                .is_some()
+    })
+    .unwrap_or(false)
 }
 
 #[no_mangle]
@@ -70,13 +106,11 @@ fn transcribe(
     if !has_signal(samples) {
         return Some(String::new());
     }
-    // The engine memory-maps the model. Drop it at the end of the request so
-    // the menu bar app doesn't keep a large GPU allocation while idle.
-    let model = Model::load(path).ok()?;
+    let model = whisper(path)?;
     if token.is_cancelled() {
         return None;
     }
-    let mut session = model.session().ok()?;
+    let mut session = model.as_ref()?.session().ok()?;
     session.set_cancel_token(token);
     let model_limit = session.limits().ok()?.effective_max_audio_ms;
     let window_ms = if model_limit > 0 {

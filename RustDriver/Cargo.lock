@@ -2923,8 +2923,6 @@ version = "0.1.0"
 dependencies = [
  "cua-driver-core",
  "platform-macos",
- "serde_json",
- "tokio",
  "transcribe-cpp",
 ]
 
